@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+c2u-scene = { path = "crates/c2u-scene" }
+c2u-demo = { path = "crates/c2u-demo" }
+c2u-assets = { path = "crates/c2u-assets" }
+
+# CS2 demo parser (the Rust core behind the `demoparser2` Python package).
+# Pinned to a commit; bump together with third_party/csgoproto.
+demoparser = { package = "parser", git = "https://github.com/LaihoE/demoparser", rev = "0f587c692e781d9aa4244660025c62d70e86d045" }
+ahash = "0.8"
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rmp-serde = "1"
+clap = { version = "4", features = ["derive"] }
+
+[patch."https://github.com/LaihoE/demoparser"]
+csgoproto = { path = "third_party/csgoproto" }
+
+[profile.dev.package."*"]
+# The demo parser is far too slow unoptimised; keep our own crates debuggable.
+opt-level = 3
+
+[profile.dev.package.parser]
+# The parser relies on wrapping bit shifts and panics with debug overflow checks
+# (upstream sets this in its own manifest, which doesn't apply to dependents).
+overflow-checks = false

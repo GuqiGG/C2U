@@ -1,0 +1,13 @@
+[package]
+name = "c2u-demo"
+description = "Turns a CS2 .dem file into a C2U scene."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+c2u-scene.workspace = true
+demoparser.workspace = true
+ahash.workspace = true
+thiserror.workspace = true

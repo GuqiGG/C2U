@@ -1,0 +1,18 @@
+[package]
+name = "c2u-cli"
+description = "Command-line front end for C2U (debugging and batch use; the main app is the desktop GUI)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "c2u"
+path = "src/main.rs"
+
+[dependencies]
+c2u-scene.workspace = true
+c2u-demo.workspace = true
+c2u-assets.workspace = true
+anyhow.workspace = true
+clap.workspace = true

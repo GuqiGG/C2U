@@ -1,0 +1,13 @@
+[package]
+name = "c2u-assets"
+description = "Finds the local CS2 install and extracts maps/models from it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"

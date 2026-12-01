@@ -1,0 +1,23 @@
+# Vendored copy of `csgoproto` from https://github.com/LaihoE/demoparser
+# (commit 0f587c692e781d9aa4244660025c62d70e86d045, MIT licensed, see LICENSE).
+#
+# Why vendored: upstream's build.rs clones the whole GameTracking-CS2 repository
+# and needs `protoc` on every fresh build. The generated Rust files are already
+# committed upstream, so this copy drops build.rs and just uses them.
+# To update: copy src/{lib,maps,message_type,protobuf}.rs from the same commit
+# as the `demoparser` rev pinned in the workspace Cargo.toml.
+[package]
+name = "csgoproto"
+version = "0.1.5"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+prost = "0.13.3"
+phf = { version = "0.11", features = ["macros"] }
+strum = { version = "0.26", features = ["derive"] }
+winnow = { version = "0.7.2", features = ["simd"] }
