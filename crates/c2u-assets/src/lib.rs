@@ -20,8 +20,20 @@ pub enum AssetError {
     Cs2Incomplete(PathBuf),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("not implemented yet: {0}")]
-    NotImplemented(&'static str),
+    #[error("invalid map name {0:?} (expected letters, digits and underscores, e.g. de_mirage)")]
+    BadMapName(String),
+    #[error("invalid player agent model path {0:?} (expected agents/models/<faction>/<agent>.vmdl)")]
+    BadAgentPath(String),
+    #[error("agent export failed for {resource}: {details}")]
+    AgentExportFailed { resource: String, details: String },
+    #[error("normal strength must be finite and non-negative, got {0}")]
+    BadNormalStrength(f32),
+    #[error("map {0:?} not found in {1:?}")]
+    MapNotFound(String, PathBuf),
+    #[error("Source2Viewer-CLI.exe not found (set C2U_SOURCE2VIEWER or run scripts/fetch_tools.ps1)")]
+    ExporterNotFound,
+    #[error("map export failed ({status}): {log_tail}")]
+    ExportFailed { status: String, log_tail: String },
 }
 
 /// A CS2 installation on disk.
@@ -63,6 +75,17 @@ impl Cs2Install {
 
     fn looks_valid(root: &Path) -> bool {
         root.join("game").join("csgo").join("pak01_dir.vpk").is_file()
+    }
+
+    /// Steam build id of the installed game (changes with every CS2 update).
+    pub fn build_id(&self) -> Option<String> {
+        // root = <library>/steamapps/common/<CS2_FOLDER>
+        let manifest = self.root.parent()?.parent()?.join(format!("appmanifest_{CS2_APP_ID}.acf"));
+        let text = std::fs::read_to_string(manifest).ok()?;
+        text.lines().find_map(|line| {
+            let rest = line.trim().strip_prefix("\"buildid\"")?;
+            Some(rest.trim().trim_matches('"').to_string())
+        })
     }
 }
 
@@ -143,12 +166,32 @@ fn same_path(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-/// Exports a map's geometry and materials to glTF for the UE5 importer.
-///
-/// Planned: drive the Source2Viewer (ValveResourceFormat) CLI on the map VPK.
-pub fn export_map(_cs2: &Cs2Install, _map_name: &str, _out_dir: &Path) -> Result<PathBuf, AssetError> {
-    Err(AssetError::NotImplemented("map export via Source2Viewer CLI"))
-}
+mod agent_export;
+mod agent_items;
+mod glove_export;
+pub use glove_export::export_glove_variant;
+mod inspect_export;
+mod locomotion_export;
+pub use locomotion_export::{default_locomotion_cache_root, export_locomotion};
+mod weapon_audio;
+pub use weapon_audio::{WeaponAudioReport, export_weapon_audio};
+mod weapon_export;
+pub use inspect_export::export_weapon_inspects;
+mod weapon_skin;
+pub use weapon_export::{WeaponExportReport, WeaponRequest, WeaponSkin, default_weapon_cache_root, export_weapons};
+pub use agent_export::{AgentExporter, AgentManifest, AgentModel, default_agent_cache_root};
+
+mod breakables;
+pub mod gltf_cleanup;
+pub mod lights;
+pub mod map_export;
+mod height_maps;
+mod normal_integration;
+mod normal_maps;
+pub use map_export::{
+    DEFAULT_NORMAL_STRENGTH, MapExport, default_cache_root, export_map,
+    export_map_with_normal_strength, find_source2viewer,
+};
 
 #[cfg(test)]
 mod tests {

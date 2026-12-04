@@ -8,6 +8,11 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+png = "0.18"
+flate2 = "1"
+rayon = "1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

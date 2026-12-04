@@ -11,3 +11,7 @@ c2u-scene.workspace = true
 demoparser.workspace = true
 ahash.workspace = true
 thiserror.workspace = true
+# Offline packet envelopes use the same dependencies as the pinned parser.
+csgoproto = { path = "../../third_party/csgoproto" }
+prost = "0.13"
+snap = "1"

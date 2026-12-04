@@ -5,9 +5,9 @@
 //! **UE5 space**: centimetres, X forward / Y right / Z up (left-handed), angles
 //! in degrees using UE's sign conventions. See [`coords`] for the conversion.
 //!
-//! Per-player data is stored column-wise ([`PlayerTrack`]): every `Vec` in a
-//! track has one entry per sampled tick. That keeps files small (no repeated
-//! keys) and maps directly onto UE animation curves.
+//! Per-player data is stored column-wise ([`PlayerTrack`]): each populated column
+//! has one entry per sampled tick. That keeps files small (no repeated keys)
+//! and maps directly onto UE animation curves.
 //!
 //! On disk a scene is MessagePack with named fields (`.c2u`) or JSON for
 //! debugging (`.json`); see [`write`] and [`read`].
@@ -51,7 +51,7 @@ pub struct Meta {
     pub generator: String,
 }
 
-/// One player's state over time. All vectors have the same length as `ticks`.
+/// One player's state over time. Optional columns may be empty. All other columns align with `ticks`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlayerTrack {
     pub steamid: u64,
@@ -77,6 +77,57 @@ pub struct PlayerTrack {
     pub team: Vec<u8>,
     /// Index into [`Scene::weapons`], or -1 for none.
     pub weapon: Vec<i16>,
+    /// Previous movement-service button mask. Missing rows or legacy scenes have no mask.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<Option<u64>>,
+    /// Active weapon reload flag.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reloading: Vec<Option<bool>>,
+    /// Pawn weapon-services flag. A false flag can coexist with the inspect input bit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holding_look_at_weapon: Vec<Option<bool>>,
+    /// Rounds in the active weapon's current clip, when reported by Source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clip_ammo: Vec<Option<i32>>,
+    /// Raw controller `m_nPawnCharacterDefIndex`; resolve nonzero definitions with `items_game`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_def_index: Vec<Option<u32>>,
+    /// Source 2 VPK-relative agent model path, when resolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_model_path: Vec<Option<String>>,
+    /// Raw Source 2 pawn model resource handle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_model_handle: Vec<Option<u64>>,
+    /// Active weapon item definition index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weapon_def_index: Vec<Option<u32>>,
+    /// Active weapon paint kit ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weapon_paint_kit: Vec<Option<u32>>,
+    /// Active weapon paint seed, when recoverable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weapon_paint_seed: Vec<Option<u32>>,
+    /// Active weapon cosmetic wear fraction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weapon_wear: Vec<Option<f32>>,
+    /// Active weapon fallback StatTrak count when explicitly supplied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weapon_stattrak: Vec<Option<i32>>,
+    /// Sticker kit IDs in the order reported by the parser.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weapon_stickers: Vec<Option<Vec<u32>>>,
+    /// Glove item definition index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub glove_def_index: Vec<Option<u32>>,
+    /// Glove paint kit ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub glove_paint_kit: Vec<Option<u32>>,
+    /// Glove paint seed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub glove_paint_seed: Vec<Option<u32>>,
+    /// Glove cosmetic wear fraction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub glove_wear: Vec<Option<f32>>,
 }
 
 impl PlayerTrack {
@@ -152,7 +203,29 @@ impl Scene {
                 ("team", p.team.len()),
                 ("weapon", p.weapon.len()),
             ];
-            for (col, len) in lens {
+            let optional_lens = [
+                ("buttons", p.buttons.len()),
+                ("reloading", p.reloading.len()),
+                ("holding_look_at_weapon", p.holding_look_at_weapon.len()),
+                ("clip_ammo", p.clip_ammo.len()),
+                ("agent_def_index", p.agent_def_index.len()),
+                ("agent_model_path", p.agent_model_path.len()),
+                ("agent_model_handle", p.agent_model_handle.len()),
+                ("weapon_def_index", p.weapon_def_index.len()),
+                ("weapon_paint_kit", p.weapon_paint_kit.len()),
+                ("weapon_paint_seed", p.weapon_paint_seed.len()),
+                ("weapon_wear", p.weapon_wear.len()),
+                ("weapon_stattrak", p.weapon_stattrak.len()),
+                ("weapon_stickers", p.weapon_stickers.len()),
+                ("glove_def_index", p.glove_def_index.len()),
+                ("glove_paint_kit", p.glove_paint_kit.len()),
+                ("glove_paint_seed", p.glove_paint_seed.len()),
+                ("glove_wear", p.glove_wear.len()),
+            ];
+            for (col, len) in lens
+                .into_iter()
+                .chain(optional_lens.into_iter().filter(|&(_, len)| len != 0))
+            {
                 if len != n {
                     return Err(SceneError::Invalid(format!(
                         "player {} ({}): column `{col}` has {len} rows, `ticks` has {n}",
@@ -259,6 +332,23 @@ mod tests {
             walking: vec![false; 2],
             team: vec![2; 2],
             weapon: vec![0, -1],
+            buttons: vec![Some((1 << 63) | (1 << 9)), None],
+            reloading: vec![Some(true), Some(false)],
+            holding_look_at_weapon: vec![Some(true), None],
+            clip_ammo: vec![Some(17), None],
+            agent_def_index: vec![Some(4619), None],
+            agent_model_path: vec![Some("characters/models/example/example.vmdl".into()), None],
+            agent_model_handle: vec![Some(u64::MAX), None],
+            weapon_def_index: vec![Some(7), None],
+            weapon_paint_kit: vec![Some(180), None],
+            weapon_paint_seed: vec![Some(23), None],
+            weapon_wear: vec![Some(0.12), None],
+            weapon_stattrak: vec![Some(0), None],
+            weapon_stickers: vec![Some(vec![6200, 6200]), None],
+            glove_def_index: vec![Some(5030), None],
+            glove_paint_kit: vec![Some(10018), None],
+            glove_paint_seed: vec![Some(70), None],
+            glove_wear: vec![Some(0.2), None],
         });
         let mut fields = BTreeMap::new();
         fields.insert("headshot".into(), Value::Bool(true));
@@ -285,6 +375,41 @@ mod tests {
     fn validate_catches_ragged_columns() {
         let mut s = sample();
         s.players[0].yaw.pop();
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_player_columns_can_be_absent() {
+        let mut s = sample();
+        s.players[0].buttons.clear();
+        s.players[0].reloading.clear();
+        s.players[0].holding_look_at_weapon.clear();
+        s.players[0].clip_ammo.clear();
+        s.players[0].agent_def_index.clear();
+        s.players[0].agent_model_path.clear();
+        s.players[0].agent_model_handle.clear();
+        s.players[0].weapon_def_index.clear();
+        s.players[0].weapon_paint_kit.clear();
+        s.players[0].weapon_paint_seed.clear();
+        s.players[0].weapon_wear.clear();
+        s.players[0].weapon_stattrak.clear();
+        s.players[0].weapon_stickers.clear();
+        s.players[0].glove_def_index.clear();
+        s.players[0].glove_paint_kit.clear();
+        s.players[0].glove_paint_seed.clear();
+        s.players[0].glove_wear.clear();
+        let json = serde_json::to_string(&s).unwrap();
+        let encoded: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for key in ["buttons", "agent_def_index", "agent_model_path", "weapon_stickers"] {
+            assert!(encoded["players"][0].get(key).is_none());
+        }
+        assert_eq!(serde_json::from_str::<Scene>(&json).unwrap(), s);
+        let packed = rmp_serde::to_vec_named(&s).unwrap();
+        let decoded = rmp_serde::from_slice::<Scene>(&packed).unwrap();
+        assert_eq!(decoded, s);
+        assert!(decoded.validate().is_ok());
+
+        s.players[0].buttons.push(Some(0));
         assert!(s.validate().is_err());
     }
 

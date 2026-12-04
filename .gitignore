@@ -3,3 +3,22 @@
 *.c2u
 *.c2u.json
 /out/
+
+# Unreal build output
+/renderer/Binaries/
+/renderer/Intermediate/
+/renderer/Saved/
+/renderer/DerivedDataCache/
+/renderer/.vs/
+/renderer/*.sln
+/ue-plugin/*/Binaries/
+/ue-plugin/*/Intermediate/
+
+# Downloaded tools (fetched by scripts/fetch_tools.ps1)
+/tools/
+# Third-party plugin build output
+/renderer/Plugins/*/Binaries/
+/renderer/Plugins/*/Intermediate/
+
+# Local engine-version experiment, never committed
+/renderer 5.8/

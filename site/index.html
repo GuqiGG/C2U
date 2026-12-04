@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C2U · CS2 录像到虚幻引擎 5</title>
+<meta name="description" content="把 Counter-Strike 2 的 .dem 录像放进 Unreal Engine 5 回放，用 Lumen、硬件光追和 Niagara 天气渲染成视频。">
+<meta property="og:title" content="C2U · CS2 录像到虚幻引擎 5">
+<meta property="og:description" content="CS2 .dem → UE5 实时回放与出片：光追、昼夜、暴雨积水。">
+<meta property="og:image" content="assets/storm-flood.jpg">
+<style>
+  :root {
+    --bg: #0b0d10;
+    --panel: #12161b;
+    --line: #1f262e;
+    --ink: #e8ecef;
+    --muted: #9aa5ae;
+    --faint: #66717a;
+    --accent: #e0a64a;
+    --accent-ink: #1a1206;
+    --t: #e0a64a;
+    --ct: #6fa8dc;
+    --radius: 14px;
+    --max: 1120px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 16px/1.7 "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; }
+  img { display: block; max-width: 100%; }
+  code, pre { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; }
+  .wrap { width: min(var(--max), 100% - 32px); margin: 0 auto; }
+
+  /* Header */
+  header.top {
+    position: sticky; top: 0; z-index: 10;
+    background: rgba(11, 13, 16, 0.78);
+    backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--line);
+  }
+  header.top .wrap { display: flex; align-items: center; justify-content: space-between; height: 60px; }
+  .brand { font-weight: 800; letter-spacing: 0.06em; text-decoration: none; }
+  .brand span { color: var(--accent); }
+  nav a { color: var(--muted); text-decoration: none; margin-left: 22px; font-size: 14px; }
+  nav a:hover { color: var(--ink); }
+  @media (max-width: 640px) { nav a:not(.gh) { display: none; } }
+
+  /* Hero */
+  .hero { position: relative; min-height: min(86vh, 760px); display: flex; align-items: flex-end; overflow: hidden; }
+  .hero img.bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .hero::after {
+    content: ""; position: absolute; inset: 0;
+    background:
+      linear-gradient(90deg, rgba(11,13,16,0.82) 0%, rgba(11,13,16,0.45) 45%, rgba(11,13,16,0) 75%),
+      linear-gradient(180deg, rgba(11,13,16,0.1) 0%, rgba(11,13,16,0.3) 50%, var(--bg) 100%);
+  }
+  .hero .wrap { position: relative; z-index: 1; padding: 0 0 64px; }
+  .eyebrow { color: var(--accent); font-weight: 700; letter-spacing: 0.12em; font-size: 13px; text-transform: uppercase; }
+  h1 { font-size: clamp(34px, 6vw, 64px); line-height: 1.1; margin: 10px 0 16px; letter-spacing: -0.01em; }
+  .lede { max-width: 640px; color: #cfd6dc; font-size: clamp(16px, 2vw, 19px); margin: 0 0 28px; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 12px 20px; border-radius: 999px; text-decoration: none; font-weight: 700; font-size: 15px;
+    border: 1px solid var(--line); background: rgba(18, 22, 27, 0.7);
+  }
+  .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .btn:hover { filter: brightness(1.08); }
+  .status-pill {
+    display: inline-block; margin-top: 22px; font-size: 13px; color: var(--muted);
+    border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; background: rgba(11,13,16,0.6);
+  }
+
+  section { padding: 84px 0; }
+  section + section { border-top: 1px solid var(--line); }
+  h2 { font-size: clamp(26px, 3.4vw, 36px); margin: 0 0 10px; }
+  .sub { color: var(--muted); margin: 0 0 36px; max-width: 680px; }
+
+  /* Gallery */
+  .gallery { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+  .gallery figure { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .gallery img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
+  .gallery figcaption { padding: 12px 16px 14px; color: var(--muted); font-size: 14px; }
+  .gallery figcaption b { color: var(--ink); font-weight: 700; margin-right: 6px; }
+  @media (max-width: 760px) { .gallery { grid-template-columns: 1fr; } }
+
+  /* Features */
+  .features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px; }
+  .card h3 { margin: 0 0 8px; font-size: 18px; }
+  .card p { margin: 0; color: var(--muted); font-size: 15px; }
+  .card .k { color: var(--accent); font-size: 13px; font-weight: 700; letter-spacing: 0.08em; margin-bottom: 10px; display: block; }
+  @media (max-width: 900px) { .features { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 600px) { .features { grid-template-columns: 1fr; } }
+
+  /* Pipeline */
+  .pipe { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .step { padding: 22px; background: var(--panel); position: relative; }
+  .step + .step { border-left: 1px solid var(--line); }
+  .step .n { font-size: 13px; color: var(--faint); font-weight: 700; }
+  .step h3 { margin: 6px 0 6px; font-size: 17px; }
+  .step p { margin: 0; color: var(--muted); font-size: 14px; }
+  @media (max-width: 860px) { .pipe { grid-template-columns: 1fr 1fr; } .step:nth-child(3) { border-left: 0; } .step:nth-child(n+3) { border-top: 1px solid var(--line); } }
+  @media (max-width: 520px) { .pipe { grid-template-columns: 1fr; } .step + .step { border-left: 0; border-top: 1px solid var(--line); } }
+
+  /* Quick start */
+  .two { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.75fr); gap: 28px; align-items: start; }
+  @media (max-width: 1040px) { .two { grid-template-columns: minmax(0, 1fr); } }
+  pre {
+    margin: 0 0 14px; padding: 16px 18px; background: #080a0c; border: 1px solid var(--line);
+    border-radius: 10px; overflow-x: auto; font-size: 14px; line-height: 1.6; color: #d6dde3;
+  }
+  pre .c { color: var(--faint); }
+  ol.steps { margin: 0; padding-left: 20px; color: var(--muted); }
+  ol.steps li { margin-bottom: 10px; }
+  ol.steps b { color: var(--ink); }
+  table.keys { width: 100%; border-collapse: collapse; font-size: 14px; }
+  table.keys td { padding: 8px 10px; border-bottom: 1px solid var(--line); color: var(--muted); vertical-align: top; }
+  table.keys td:first-child { color: var(--ink); white-space: nowrap; font-family: "Cascadia Code", Consolas, monospace; }
+  ul.req { margin: 0; padding-left: 20px; color: var(--muted); }
+  ul.req li { margin-bottom: 8px; }
+
+  /* Roadmap */
+  .road { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  .road div { display: flex; gap: 12px; align-items: baseline; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .road .tag { font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+  .done { background: rgba(111, 191, 135, 0.14); color: #8fd3a5; }
+  .wip { background: rgba(224, 166, 74, 0.16); color: var(--accent); }
+  .todo { background: rgba(154, 165, 174, 0.12); color: var(--muted); }
+  .road span:last-child { color: var(--muted); font-size: 15px; }
+  .road b { color: var(--ink); }
+  @media (max-width: 760px) { .road { grid-template-columns: 1fr; } }
+
+  footer { padding: 40px 0 56px; border-top: 1px solid var(--line); color: var(--faint); font-size: 13px; }
+  footer p { margin: 0 0 6px; }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#">C2<span>U</span></a>
+    <nav>
+      <a href="#gallery">画面</a>
+      <a href="#features">功能</a>
+      <a href="#start">快速开始</a>
+      <a href="#roadmap">进度</a>
+      <a class="gh" href="https://github.com/GuqiGG/C2U">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<div class="hero">
+  <img class="bg" src="assets/storm-flood.jpg" alt="C2U 导出画面：Mirage 暴雨积水，第一人称手持手枪">
+  <div class="wrap">
+    <div class="eyebrow">CS2 Demo → Unreal Engine 5</div>
+    <h1>把 CS2 录像，<br>放进虚幻引擎 5 里重新拍一遍。</h1>
+    <p class="lede">C2U 读取 Counter-Strike 2 的 <code>.dem</code> 录像，从你本机的 CS2 导出原版地图、角色和武器，在 UE5 中按 tick 回放整场比赛，再用 Lumen、硬件光追、真实昼夜和 Niagara 暴雨渲染成视频。</p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/GuqiGG/C2U">查看源码</a>
+      <a class="btn" href="#start">快速开始</a>
+    </div>
+    <span class="status-pill">早期开发中 · Windows · UE 5.8</span>
+  </div>
+</div>
+
+<main>
+  <section id="gallery">
+    <div class="wrap">
+      <h2>实际画面</h2>
+      <p class="sub">以下都是 C2U 直接导出或查看器的截图（上海 Major 2024，Spirit vs HEROIC，Mirage），没有后期修图。</p>
+      <div class="gallery">
+        <figure>
+          <img src="assets/storm-flood.jpg" alt="暴雨积水的街道，第一人称视角" loading="lazy">
+          <figcaption><b>暴雨小洪水</b>整片露天地面积水，Single Layer Water 着色，雨滴和走动的玩家会激起波纹。</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/night-rain.jpg" alt="夜间暴雨，灯光倒映在积水里" loading="lazy">
+          <figcaption><b>夜雨</b>开暴雨自动入夜，地图自带的灯具按真实流明点亮，倒映在水面上。</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/pov-run.jpg" alt="第一人称奔跑中的画面" loading="lazy">
+          <figcaption><b>第一人称回放</b>选手视角、原版武器与手套皮肤、CS:GO 式镜头晃动，导出 1080p / 30 fps。</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/viewer.jpg" alt="C2U 查看器界面，带回合进度条" loading="lazy">
+          <figcaption><b>查看器</b>中文磨砂面板：回合跳转、倍速、切换选手、调时间与天气、一键导出片段。</figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="features">
+    <div class="wrap">
+      <h2>它能做什么</h2>
+      <p class="sub">核心是一个 Rust 命令行工具加一个 UE5 运行时插件；查看器和导出用的是同一套渲染。</p>
+      <div class="features">
+        <div class="card"><span class="k">DEMO</span><h3>逐 tick 解析录像</h3><p>位置、视角、武器、开火、投掷物、死亡和回合事件，转成紧凑的 <code>.c2u</code> 场景文件。</p></div>
+        <div class="card"><span class="k">MAP</span><h3>原版地图导出</h3><p>从本机 CS2 安装提取几何、材质与贴图（glTF），CS2 更新后自动重新导出，不分发任何游戏素材。</p></div>
+        <div class="card"><span class="k">CHARACTERS</span><h3>角色、武器、皮肤</h3><p>选手的探员模型、原版移动动画、武器模型与皮肤图案，第一人称手臂和手套 2048 贴图。</p></div>
+        <div class="card"><span class="k">LIGHT</span><h3>真实昼夜</h3><p>按经纬度和日期计算太阳、月亮位置，大气散射、体积云、虚拟阴影贴图，Lumen 全局光照与硬件光追。</p></div>
+        <div class="card"><span class="k">WEATHER</span><h3>引擎原生天气</h3><p>Niagara 雨幕（屋檐下不淋雨）、湿润材质、积水与实时波纹；枪口火光、燃烧瓶火焰、烟雾。</p></div>
+        <div class="card"><span class="k">EXPORT</span><h3>一键导出片段</h3><p>查看器离屏自录：固定 1/30 秒步长、1920×1080、带 HUD，画面与你在查看器里看到的一致。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="wrap">
+      <h2>工作流程</h2>
+      <p class="sub">录像和地图都留在你自己的电脑上处理。</p>
+      <div class="pipe">
+        <div class="step"><div class="n">01</div><h3>解析 .dem</h3><p>Rust 读取录像，输出 <code>.c2u</code> 场景。</p></div>
+        <div class="step"><div class="n">02</div><h3>导出素材</h3><p>从本机 CS2 导出地图、探员、武器和动作。</p></div>
+        <div class="step"><div class="n">03</div><h3>UE5 回放</h3><p>插件运行时加载地图，按 tick 驱动选手与特效。</p></div>
+        <div class="step"><div class="n">04</div><h3>出片</h3><p>选时间段和视角，导出 MP4（FFmpeg 编码）。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="start">
+    <div class="wrap">
+      <h2>快速开始（开发者）</h2>
+      <p class="sub">目前面向开发者：需要自己装好 UE 5.8 和 Rust。独立安装包还在计划中。</p>
+      <div class="two">
+        <div>
+          <pre><span class="c"># 1. 取代码</span>
+git clone https://github.com/GuqiGG/C2U.git
+cd C2U
+
+<span class="c"># 2. 下载外部工具（Source2Viewer CLI，约 68 MB，校验 SHA256）</span>
+powershell -ExecutionPolicy Bypass -File scripts/fetch_tools.ps1
+
+<span class="c"># 3. 一键转换 demo、导出地图、编译并打开查看器</span>
+powershell -ExecutionPolicy Bypass -File scripts/play.ps1 -Demo path\to\match.dem
+
+<span class="c"># 直接开暴雨</span>
+powershell -ExecutionPolicy Bypass -File scripts/play.ps1 -Demo path\to\match.dem -Storm</pre>
+          <ol class="steps">
+            <li>也可以把 <code>.dem</code> 拖到 <b>play.bat</b> 上；显卡不支持光追时用 <b>play-no-rt.bat</b>。</li>
+            <li>第一次启动要编译着色器，加载地图约 20 秒。</li>
+            <li>按 <b>Tab</b> 打开面板，可以导入本机 demo、切地图、调时间与天气、导出片段。</li>
+          </ol>
+        </div>
+        <div>
+          <table class="keys">
+            <tr><td>WASD + 鼠标</td><td>自由视角飞行，E/Q 上下，Shift 加速</td></tr>
+            <tr><td>1 ～ 0</td><td>切到第 N 名选手的第一人称；F 回到自由视角</td></tr>
+            <tr><td>K / J / L</td><td>暂停；后退 / 前进 5 秒</td></tr>
+            <tr><td>[ ]</td><td>调播放速度</td></tr>
+            <tr><td>T / G</td><td>调时间（按住连续调）</td></tr>
+            <tr><td>U / V</td><td>开关暴雨 / 云层</td></tr>
+            <tr><td>Tab / M</td><td>打开磨砂设置面板</td></tr>
+          </table>
+          <h3 style="margin:28px 0 10px;font-size:17px">需要</h3>
+          <ul class="req">
+            <li>Windows 10/11，本机安装了 Counter-Strike 2</li>
+            <li>Unreal Engine 5.8、Rust（stable）、FFmpeg（导出 MP4 用）</li>
+            <li>支持 DX12 的显卡；硬件光追需要 RTX / RDNA2 及以上</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="roadmap">
+    <div class="wrap">
+      <h2>进度</h2>
+      <p class="sub">项目还在早期，下面是当前状态。详细交接记录在仓库的 <code>docs/HANDOFF.md</code>。</p>
+      <div class="road">
+        <div><span class="tag done">完成</span><span><b>Demo 解析</b> 与场景格式</span></div>
+        <div><span class="tag done">完成</span><span><b>地图导出</b>、灯具、可破坏物</span></div>
+        <div><span class="tag done">完成</span><span><b>角色与武器</b>：探员、原版动画、皮肤</span></div>
+        <div><span class="tag done">完成</span><span><b>天空与昼夜</b>、Lumen / 硬件光追</span></div>
+        <div><span class="tag done">完成</span><span><b>暴雨</b>：Niagara 雨、积水、波纹</span></div>
+        <div><span class="tag wip">进行中</span><span><b>导出</b>：查看器自录已可用，继续打磨</span></div>
+        <div><span class="tag wip">进行中</span><span><b>特效</b>：烟雾按原版重做、落地水花</span></div>
+        <div><span class="tag todo">计划</span><span><b>桌面程序与安装包</b>，无需安装 UE5</span></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p>C2U 是独立的开源项目，与 Valve、Epic Games 没有任何关联。Counter-Strike 2 是 Valve Corporation 的商标。</p>
+    <p>本项目不分发任何游戏素材：地图、模型和贴图都从用户本机已安装的 CS2 中导出。</p>
+    <p><a href="https://github.com/GuqiGG/C2U">github.com/GuqiGG/C2U</a></p>
+  </div>
+</footer>
+
+</body>
+</html>
