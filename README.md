@@ -1,5 +1,7 @@
 # C2U — CS2 Demo to Unreal Engine 5
 
+CD2U5 / CS2 Demo To UE5 is a realistic renderer for animators: it removes the large step of making UE5 CS videos. Now you only need a `.dem` and the CS2 game.
+
 > 把 Counter-Strike 2 的 `.dem` 录像在 Unreal Engine 5 中回放，用 UE5 的硬件光追、Lumen、Niagara 天气等能力渲染出电影级的视频。最终是一个独立的桌面软件，用户不需要安装 UE5。
 
 **状态：** 早期开发。Rust 核心能把 demo 转成 `.c2u` 场景文件，并从本机 CS2 导出完整地图（几何 + 材质贴图，不含光照）；UE5 插件能在运行时加载地图并回放玩家移动（目前用彩色圆柱代替角色），并有自己的天空与昼夜系统（真实太阳轨迹、大气、体积云、动态阴影、Lumen GI，可任意调时间），地图自带的灯具也会按真实流明和色温亮起；角色、特效、天气、出片和桌面程序尚未开始。
