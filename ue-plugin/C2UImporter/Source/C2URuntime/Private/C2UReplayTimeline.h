@@ -1,19 +1,29 @@
 #pragma once
+
 #include "CoreMinimal.h"
-#include "Widgets/SCompoundWidget.h"
+#include "C2UGameMode.h"
+#include "UObject/WeakObjectPtr.h"
+
 class AC2UPlayerController;
-class SC2UReplayTimeline : public SCompoundWidget
+class AC2UReplayActor;
+namespace C2U { struct FScene; }
+
+class FC2UReplayTimeline
 {
 public:
-	SLATE_BEGIN_ARGS(SC2UReplayTimeline) {}
-		SLATE_ARGUMENT(TWeakObjectPtr<AC2UPlayerController>, Controller)
-	SLATE_END_ARGS()
-	void Construct(const FArguments& Args);
+	~FC2UReplayTimeline();
+	void Draw(AC2UPlayerController& PC);
+
 private:
-	TWeakObjectPtr<AC2UPlayerController> Controller;
-	TOptional<double> Start, End;
+	void DrawTrack(AC2UReplayActor& Replay, const C2U::FScene& Scene, bool bInteractive);
+	void FinishScrubbing();
+
+	TWeakObjectPtr<AC2UReplayActor> IndexedReplay;
+	const C2U::FScene* IndexedScene = nullptr;
+	TArray<int32> Rounds;
+	TOptional<double> Start;
+	TOptional<double> End;
 	int32 RenderPlayer = INDEX_NONE;
-	TWeakObjectPtr<class AC2UReplayActor> PickerReplay;
-	TWeakObjectPtr<class AC2UReplayActor> SelectionReplay;
-	const void* SelectionScene = nullptr;
+	FC2UClipExportSettings ExportSettings;
+	TWeakObjectPtr<AC2UReplayActor> ScrubReplay;
 };

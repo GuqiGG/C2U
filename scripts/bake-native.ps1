@@ -2,9 +2,10 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Map,
-    [Parameter(Mandatory)][string]$Scene,
+    [string]$Scene,
+    [switch]$ReuseMap,
     [string]$Engine = 'D:\UE_5.8',
-    [ValidateSet('Map','MapVerify','ReplayAssets','Locomotion')][string[]]$Stage = @('Map','MapVerify','ReplayAssets','Locomotion'),
+    [ValidateSet('Map','MapLighting','MapVerify','ReplayAssets','Locomotion')][string[]]$Stage = @('Map','MapLighting','MapVerify','ReplayAssets','Locomotion'),
     [switch]$SkipBuild
 )
 $ErrorActionPreference = 'Stop'
@@ -12,7 +13,11 @@ $Root = (Resolve-Path -LiteralPath "$PSScriptRoot/..").Path
 $Project = (Resolve-Path -LiteralPath "$Root/renderer/C2URenderer.uproject").Path
 $Editor = (Resolve-Path -LiteralPath "$Engine/Engine/Binaries/Win64/UnrealEditor-Cmd.exe").Path
 $env:C2U_NATIVE_MAP_GLTF = (Resolve-Path -LiteralPath $Map).Path
-$env:C2U_NATIVE_SCENE = (Resolve-Path -LiteralPath $Scene).Path
+if (!$Scene -and ($Stage -contains 'ReplayAssets' -or $Stage -contains 'MapVerify')) {
+    throw '-Scene is required for ReplayAssets and MapVerify.'
+}
+$env:C2U_NATIVE_SCENE = if ($Scene) { (Resolve-Path -LiteralPath $Scene).Path } else { '' }
+$env:C2U_NATIVE_MAP_REUSE = if ($ReuseMap) { '1' } else { '0' }
 $env:C2U_TEST_SCENE = $env:C2U_NATIVE_SCENE
 . "$PSScriptRoot/ue_session_guard.ps1"
 try {
@@ -22,7 +27,11 @@ try {
     }
     $Run = Join-Path $Root ('target/native-assets/' + [guid]::NewGuid().ToString('N'))
     foreach ($Name in $Stage) {
-        $Test = if ($Name -eq "MapVerify") { "C2U.Native.Map.Verify" } else { "C2U.Native.$Name.Generate" }
+        $Test = switch ($Name) {
+            'MapLighting' { 'C2U.Native.Map.WarmLighting' }
+            'MapVerify' { 'C2U.Native.Map.Verify' }
+            default { "C2U.Native.$Name.Generate" }
+        }
         $Report = Join-Path $Run $Name
         New-Item -ItemType Directory -Force $Report | Out-Null
         $ErrorActionPreference = 'Continue'

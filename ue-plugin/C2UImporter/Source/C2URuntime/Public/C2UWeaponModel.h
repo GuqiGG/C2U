@@ -73,11 +73,14 @@ public:
 	// Viewer only: import models that are not cached yet in the background (the component
 	// shows nothing until OnModelReady). Tests and clip export keep the synchronous import.
 	static void SetAsyncImports(bool bEnabled);
-	// Called when a background import this component waited for has been displayed.
+	// Called on the game thread after a background import settles or its displayed grip is ready.
 	TFunction<void()> OnModelReady;
+	// Called on the game thread when a clip requested by the current weapon becomes available.
+	TFunction<void()> OnAnimationReady;
 	// Used by the background import task.
-	void FinishAsyncImport(const FString& Path);
+	void FinishAsyncImport(const FString& Path, const FDateTime& Timestamp);
 	bool IsModelPending() const { return !PendingPath.IsEmpty(); }
+	bool HasModel() const { return !MeshComponents.IsEmpty(); }
 
 	UC2UWeaponModel();
 
@@ -137,8 +140,11 @@ protected:
 	virtual void OnHiddenInGameChanged() override;
 
 private:
-	bool StartAsyncImport(const FString& Path, const FDateTime& Timestamp);
+	friend class UC2UWeaponImportTask;
+	void StartAsyncImport(const FString& Path, const FDateTime& Timestamp);
 	FString PendingPath;
+	FDateTime PendingTimestamp;
+	FString PendingDefaultPath;
 
 	void ConfigureMesh(UMeshComponent& Mesh) const;
 	void ApplyWeaponBonePose(const TMap<FName, FTransform>& BoneLocals);
@@ -147,6 +153,7 @@ private:
 	void ResetAnimationAssets();
 	bool ResolveInspectAnimation();
 	const FC2UFirstPersonClip* ResolveFirstPersonAnimation(EC2UFirstPersonAction Action);
+	TSharedPtr<const FC2UFirstPersonClip> FindFirstPersonClip(const FString& Path);
 
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UMeshComponent>> MeshComponents;
@@ -159,13 +166,19 @@ private:
 	TOptional<FTransform> PreFirstPersonTransform;
 	TMap<EC2UFirstPersonAction, FString> FirstPersonClipPaths;
 	TMap<EC2UFirstPersonAction, TSharedPtr<const FC2UFirstPersonClip>> FirstPersonClips;
+	TSet<FString> PendingFirstPersonClips;
+	TMap<FString, TSharedPtr<const FC2UFirstPersonClip>> LoadedFirstPersonClips;
+	bool bGripPosePending = false;
 	bool bTriedFirstPersonManifest = false;
 	bool bUseInspectStartForIdle = false;
 	bool bTriedInspectManifest = false;
+	FString InspectClipPath;
+	FString InspectIdlePath;
 	bool bFirstPerson = true;
 	TOptional<FTransform> WeaponBone;
 	FString WeaponModelRigName;
 	bool bHasWeaponBonePose = false;
 	TSharedPtr<const struct FC2UGripPose> GripPose;
 	bool bTriedGripPose = false;
+	uint64 AnimationGeneration = 0;
 };

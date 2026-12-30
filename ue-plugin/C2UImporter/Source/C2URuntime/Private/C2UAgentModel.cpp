@@ -6,25 +6,28 @@
 
 #include "C2UPlayerProxy.h"
 #include "Algo/AllOf.h"
+#include "Async/Async.h"
 #include "Components/PoseableMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAssetCommon.h"
+#include "Rendering/SkeletalMeshRenderData.h"
 #include "HAL/FileManager.h"
+#include "Materials/MaterialInterface.h"
+#include "Misc/ScopeExit.h"
 #include "glTFRuntimeAsset.h"
 #include "glTFRuntimeFunctionLibrary.h"
+#include "UObject/StrongObjectPtr.h"
 
 #if WITH_EDITOR
-#include "Engine/SkinnedAssetCommon.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "Misc/SecureHash.h"
-#include "Rendering/SkeletalMeshRenderData.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
-#include "UObject/StrongObjectPtr.h"
 
 namespace C2U
 {
@@ -273,6 +276,7 @@ namespace
 		// (C2U::CompressMeshTextures): first-person arms and gloves fill the screen corner and
 		// keep the full 4096; third-person players read fine at 2048.
 		const int32 MaxSize = bFirstPerson ? 4096 : 2048;
+		Config.MaterialsConfig.bLoadMipMaps = true;
 		Config.MaterialsConfig.ImagesConfig.MaxWidth = MaxSize;
 		Config.MaterialsConfig.ImagesConfig.MaxHeight = MaxSize;
 		const TSharedPtr<FJsonObject> Root = Asset.GetParser()->GetJsonRoot();
@@ -318,18 +322,28 @@ namespace
 		return Config;
 	}
 
-	UglTFRuntimeAsset* LoadAgentSource(const FString& Path)
+	FglTFRuntimeConfig AgentLoaderConfig()
 	{
 		FglTFRuntimeConfig LoaderConfig;
 		// Source2Viewer exports (SourceY, SourceZ, SourceX) in metres. Match C2U's X forward and Y right.
 		LoaderConfig.TransformBaseType = EglTFRuntimeTransformBaseType::LeftHanded;
-		return UglTFRuntimeFunctionLibrary::glTFLoadAssetFromFilename(Path, false, LoaderConfig);
+		return LoaderConfig;
 	}
 
-	using FOnAgentMesh = TFunctionRef<bool(USkeletalMesh&, const FglTFRuntimeNode&, const FglTFRuntimeSkeletalMeshConfig&)>;
+	UglTFRuntimeAsset* LoadAgentSource(const FString& Path)
+	{
+		return UglTFRuntimeFunctionLibrary::glTFLoadAssetFromFilename(Path, false, AgentLoaderConfig());
+	}
 
-	bool ImportModel(UglTFRuntimeAsset& Asset, bool bFirstPerson, TArray<FModelMesh>& OutModel, FString& OutError,
-		FOnAgentMesh OnMesh)
+	struct FAgentMeshNode
+	{
+		FglTFRuntimeNode Node;
+		FTransform Transform;
+		bool bSleeve;
+		bool bWorldBody;
+	};
+
+	bool FindAgentMeshNodes(UglTFRuntimeAsset& Asset, bool bFirstPerson, TArray<FAgentMeshNode>& OutNodes, FString& OutError)
 	{
 		const TArray<FglTFRuntimeScene> Scenes = Asset.GetScenes();
 		if (Scenes.IsEmpty())
@@ -342,7 +356,6 @@ namespace
 		TArray<int32> Pending = Scenes[0].RootNodesIndices;
 		TSet<int32> Visited;
 		bool bHasBody = false;
-		const FglTFRuntimeSkeletalMeshConfig MeshConfig = BuildAgentMeshConfig(Asset, bFirstPerson);
 		while (!Pending.IsEmpty())
 		{
 			const int32 Index = Pending.Pop(EAllowShrinking::No);
@@ -365,11 +378,9 @@ namespace
 			{
 				continue;
 			}
-			USkeletalMesh* Mesh = Node.MeshIndex >= 0 && Node.SkinIndex >= 0
-				? Asset.LoadSkeletalMesh(Node.MeshIndex, Node.SkinIndex, MeshConfig) : nullptr;
-			if (!Mesh || Mesh->GetMaterials().IsEmpty() || Asset.HasErrors())
+			if (Node.MeshIndex < 0 || Node.SkinIndex < 0)
 			{
-				OutError = FString::Printf(TEXT("could not load the skin and materials for %s"), *Node.Name);
+				OutError = FString::Printf(TEXT("glTF has an invalid mesh or skin for %s"), *Node.Name);
 				return false;
 			}
 			FTransform NodeTransform = Node.Transform;
@@ -386,17 +397,7 @@ namespace
 				NodeTransform = NodeTransform * Parent.Transform;
 				ParentIndex = Parent.ParentIndex;
 			}
-			// Poseable meshes use the imported bounds. The narrow glove/sleeve bind pose is far
-			// above the first-person camera-space targets, so include room for the posed limbs.
-			const FVector BoundsExtension(bFirstPerson ? 190.0 : 75.0);
-			Mesh->SetNegativeBoundsExtension(BoundsExtension);
-			Mesh->SetPositiveBoundsExtension(BoundsExtension);
-			if (!OnMesh(*Mesh, Node, MeshConfig))
-			{
-				return false;
-			}
-			C2U::CompressMeshTextures(Mesh);
-			OutModel.Add({Mesh, NodeTransform, bSleeve, !bFirstPerson && bBody});
+			OutNodes.Add({MoveTemp(Node), NodeTransform, bSleeve, !bFirstPerson && bBody});
 			bHasBody |= bBody;
 		}
 		if (!bHasBody)
@@ -404,6 +405,44 @@ namespace
 			OutError = bFirstPerson ? TEXT("glTF has no first-person arms") : TEXT("glTF has no third-person body");
 		}
 		return bHasBody;
+	}
+
+	void ExtendAgentBounds(USkeletalMesh& Mesh, bool bFirstPerson)
+	{
+		// Include room for the first-person limbs posed far outside the narrow glove/sleeve bind pose.
+		const FVector Extension(bFirstPerson ? 190.0 : 75.0);
+		Mesh.SetNegativeBoundsExtension(Extension);
+		Mesh.SetPositiveBoundsExtension(Extension);
+	}
+
+	using FOnAgentMesh = TFunctionRef<bool(USkeletalMesh&, const FglTFRuntimeNode&, const FglTFRuntimeSkeletalMeshConfig&)>;
+
+	bool ImportModel(UglTFRuntimeAsset& Asset, bool bFirstPerson, TArray<FModelMesh>& OutModel, FString& OutError,
+		FOnAgentMesh OnMesh)
+	{
+		TArray<FAgentMeshNode> Nodes;
+		if (!FindAgentMeshNodes(Asset, bFirstPerson, Nodes, OutError))
+		{
+			return false;
+		}
+		const FglTFRuntimeSkeletalMeshConfig MeshConfig = BuildAgentMeshConfig(Asset, bFirstPerson);
+		for (const FAgentMeshNode& Entry : Nodes)
+		{
+			USkeletalMesh* Mesh = Asset.LoadSkeletalMesh(Entry.Node.MeshIndex, Entry.Node.SkinIndex, MeshConfig);
+			if (!Mesh || Mesh->GetMaterials().IsEmpty() || Asset.HasErrors())
+			{
+				OutError = FString::Printf(TEXT("could not load the skin and materials for %s"), *Entry.Node.Name);
+				return false;
+			}
+			ExtendAgentBounds(*Mesh, bFirstPerson);
+			if (!OnMesh(*Mesh, Entry.Node, MeshConfig))
+			{
+				return false;
+			}
+			C2U::CompressMeshTextures(Mesh);
+			OutModel.Add({Mesh, Entry.Transform, Entry.bSleeve, Entry.bWorldBody});
+		}
+		return true;
 	}
 
 	bool ImportModel(const FString& Path, bool bFirstPerson, TArray<FModelMesh>& OutModel, FString& OutError)
@@ -418,6 +457,15 @@ namespace
 		}
 		return ImportModel(*Asset, bFirstPerson, OutModel, OutError,
 			[](USkeletalMesh&, const FglTFRuntimeNode&, const FglTFRuntimeSkeletalMeshConfig&) { return true; });
+	}
+
+	bool HasAgentRig(const FReferenceSkeleton& Skeleton)
+	{
+		return Algo::AllOf(PartBones, [&Skeleton](FName Name) { return Skeleton.FindBoneIndex(Name) != INDEX_NONE; })
+			&& Skeleton.FindBoneIndex(TEXT("spine_0")) != INDEX_NONE
+			&& Skeleton.FindBoneIndex(TEXT("spine_2")) != INDEX_NONE
+			&& Skeleton.FindBoneIndex(TEXT("spine_3")) != INDEX_NONE
+			&& Skeleton.FindBoneIndex(TEXT("head_0")) != INDEX_NONE;
 	}
 
 #if WITH_EDITOR
@@ -458,15 +506,6 @@ namespace
 	FString AgentMeshName(bool bFirstPerson, int32 MeshIndex)
 	{
 		return FString::Printf(TEXT("SK_%s_%d"), bFirstPerson ? TEXT("FirstPerson") : TEXT("World"), MeshIndex);
-	}
-
-	bool HasAgentRig(const FReferenceSkeleton& Skeleton)
-	{
-		return Algo::AllOf(PartBones, [&Skeleton](FName Name) { return Skeleton.FindBoneIndex(Name) != INDEX_NONE; })
-			&& Skeleton.FindBoneIndex(TEXT("spine_0")) != INDEX_NONE
-			&& Skeleton.FindBoneIndex(TEXT("spine_2")) != INDEX_NONE
-			&& Skeleton.FindBoneIndex(TEXT("spine_3")) != INDEX_NONE
-			&& Skeleton.FindBoneIndex(TEXT("head_0")) != INDEX_NONE;
 	}
 
 	bool LoadNativeView(const FString& Key, bool bFirstPerson, TArray<FModelMesh>& OutView)
@@ -576,6 +615,201 @@ namespace
 	}
 }
 
+struct FC2UAgentImport
+{
+	FString Path;
+	TArray<TWeakObjectPtr<UC2UAgentModel>> Waiters;
+	TStrongObjectPtr<UglTFRuntimeAsset> Source;
+	TArray<FAgentMeshNode> Nodes;
+	FglTFRuntimeSkeletalMeshConfig Config;
+	TArray<TStrongObjectPtr<UMaterialInterface>> Materials;
+	TArray<FModelMesh> Result;
+	TArray<TStrongObjectPtr<USkeletalMesh>> Meshes;
+};
+
+namespace
+{
+	// Keep one import in flight and one latest request. All queue operations run on the game thread.
+	TStrongObjectPtr<UC2UAgentImportTask> ActiveAgentImport;
+	TSharedPtr<FC2UAgentImport> QueuedAgentImport;
+}
+
+void UC2UAgentImportTask::Request(UC2UAgentModel& Agent, const FString& Path)
+{
+	if (ActiveAgentImport && ActiveAgentImport->Import->Path == Path)
+	{
+		ActiveAgentImport->Import->Waiters.AddUnique(&Agent);
+		return;
+	}
+	if (QueuedAgentImport && QueuedAgentImport->Path != Path)
+	{
+		for (const TWeakObjectPtr<UC2UAgentModel>& Waiter : QueuedAgentImport->Waiters)
+		{
+			if (UC2UAgentModel* Previous = Waiter.Get(); Previous && Previous->FirstPersonPath == QueuedAgentImport->Path
+				&& Previous->FirstPersonLoadState == UC2UAgentModel::EFirstPersonLoadState::Pending)
+			{
+				Previous->FirstPersonLoadState = UC2UAgentModel::EFirstPersonLoadState::Unloaded;
+			}
+		}
+		QueuedAgentImport.Reset();
+	}
+	if (!QueuedAgentImport)
+	{
+		QueuedAgentImport = MakeShared<FC2UAgentImport>();
+		QueuedAgentImport->Path = Path;
+	}
+	QueuedAgentImport->Waiters.AddUnique(&Agent);
+	StartNext();
+}
+
+void UC2UAgentImportTask::Cancel(UC2UAgentModel& Agent)
+{
+	const TWeakObjectPtr<UC2UAgentModel> Waiter(&Agent);
+	if (ActiveAgentImport)
+	{
+		ActiveAgentImport->Import->Waiters.RemoveSingleSwap(Waiter);
+	}
+	if (QueuedAgentImport)
+	{
+		QueuedAgentImport->Waiters.RemoveSingleSwap(Waiter);
+		if (QueuedAgentImport->Waiters.IsEmpty())
+		{
+			QueuedAgentImport.Reset();
+		}
+	}
+}
+
+void UC2UAgentImportTask::StartNext()
+{
+	if (ActiveAgentImport || !QueuedAgentImport)
+	{
+		return;
+	}
+	QueuedAgentImport->Waiters.RemoveAllSwap([](const TWeakObjectPtr<UC2UAgentModel>& Waiter) { return !Waiter.IsValid(); });
+	if (QueuedAgentImport->Waiters.IsEmpty())
+	{
+		QueuedAgentImport.Reset();
+		return;
+	}
+	UC2UAgentImportTask* Task = NewObject<UC2UAgentImportTask>();
+	ActiveAgentImport.Reset(Task);
+	Task->Import = MoveTemp(QueuedAgentImport);
+	const FglTFRuntimeConfig Config = AgentLoaderConfig();
+	const FString Path = Task->Import->Path;
+	// Parse via glTFRuntime on a worker and create the UObject on the game thread, where we can
+	// protect it from GC before handing it off to the plugin's skeletal mesh loader.
+	Async(EAsyncExecution::ThreadPool, [Path, Config, Task]()
+	{
+		TSharedPtr<FglTFRuntimeParser> Parser = FglTFRuntimeParser::FromFilename(Path, Config);
+		AsyncTask(ENamedThreads::GameThread, [Task, Parser = MoveTemp(Parser)]()
+		{
+			// The active slot survives even if its last requester goes away during parsing.
+			Task->SourceReady(Parser);
+		});
+	});
+}
+
+void UC2UAgentImportTask::SourceReady(const TSharedPtr<FglTFRuntimeParser>& Parser)
+{
+	if (Import->Waiters.IsEmpty() || !Parser)
+	{
+		Finish(TEXT("could not read glTF"));
+		return;
+	}
+	UglTFRuntimeAsset* Source = NewObject<UglTFRuntimeAsset>(this);
+	Import->Source.Reset(Source);
+	if (!Source->SetParser(Parser.ToSharedRef()))
+	{
+		Finish(TEXT("could not initialize glTF"));
+		return;
+	}
+	FString Error;
+	if (!FindAgentMeshNodes(*Source, true, Import->Nodes, Error))
+	{
+		Finish(Error);
+		return;
+	}
+	Import->Config = BuildAgentMeshConfig(*Source, true);
+	for (const auto& Override : Import->Config.MaterialsConfig.UberMaterialsOverrideMap)
+	{
+		Import->Materials.Emplace(Override.Value);
+	}
+	LoadNextMesh();
+}
+
+void UC2UAgentImportTask::LoadNextMesh()
+{
+	const FglTFRuntimeNode& Node = Import->Nodes[Import->Result.Num()].Node;
+	FglTFRuntimeSkeletalMeshAsync Done;
+	Done.BindUFunction(this, GET_FUNCTION_NAME_CHECKED(UC2UAgentImportTask, OnMeshReady));
+	Import->Source->LoadSkeletalMeshAsync(Node.MeshIndex, Node.SkinIndex, Done, Import->Config);
+}
+
+void UC2UAgentImportTask::OnMeshReady(USkeletalMesh* Mesh)
+{
+	if (Import->Waiters.IsEmpty())
+	{
+		Finish(TEXT("request cancelled"));
+		return;
+	}
+	const FAgentMeshNode& Entry = Import->Nodes[Import->Result.Num()];
+	if (!Mesh || Mesh->GetMaterials().IsEmpty() || Import->Source->HasErrors() || !HasAgentRig(Mesh->GetRefSkeleton()))
+	{
+		Finish(FString::Printf(TEXT("could not load a compatible skin and materials for %s"), *Entry.Node.Name));
+		return;
+	}
+	ExtendAgentBounds(*Mesh, true);
+	C2U::CompressMeshTextures(Mesh);
+	Import->Meshes.Emplace(Mesh);
+	Import->Result.Add({Mesh, Entry.Transform, Entry.bSleeve, Entry.bWorldBody});
+	if (Import->Result.Num() == Import->Nodes.Num())
+	{
+		Finish(FString());
+		return;
+	}
+	LoadNextMesh();
+}
+
+void UC2UAgentImportTask::Finish(const FString& Error)
+{
+	// Free the active slot but keep the task alive through notification.
+	const TStrongObjectPtr<UC2UAgentImportTask> Finished = MoveTemp(ActiveAgentImport);
+	const TSharedPtr<FC2UAgentImport> Completed = MoveTemp(Finished->Import);
+	const bool bSucceeded = Error.IsEmpty();
+	if (bSucceeded)
+	{
+		const FString Key = Completed->Path + TEXT("|FirstPerson");
+		const TArray<FModelMesh>* Cached = ModelCache.Find(Key);
+		if (!Cached || !HasLiveMeshes(*Cached))
+		{
+			PinAgent(Key, Completed->Result);
+			ModelCache.Add(Key, MoveTemp(Completed->Result));
+		}
+	}
+	else if (!Completed->Waiters.IsEmpty())
+	{
+		UE_LOG(LogC2UAgentModel, Warning, TEXT("%s: %s"), *Completed->Path, *Error);
+	}
+	for (const TWeakObjectPtr<UC2UAgentModel>& Waiter : Completed->Waiters)
+	{
+		if (UC2UAgentModel* Agent = Waiter.Get(); Agent && Agent->IsRegistered()
+			&& Agent->FirstPersonPath == Completed->Path
+			&& Agent->FirstPersonLoadState == UC2UAgentModel::EFirstPersonLoadState::Pending)
+		{
+			Agent->FirstPersonLoadState = bSucceeded ? UC2UAgentModel::EFirstPersonLoadState::Unloaded
+				: UC2UAgentModel::EFirstPersonLoadState::Failed;
+			if (bSucceeded)
+			{
+				if (AC2UPlayerProxy* Proxy = Cast<AC2UPlayerProxy>(Agent->GetOwner()))
+				{
+					Proxy->RequestPovAssetRefresh();
+				}
+			}
+		}
+	}
+	StartNext();
+}
+
 UC2UAgentModel::UC2UAgentModel()
 {
 	PrimaryComponentTick.bCanEverTick = false;
@@ -655,15 +889,17 @@ bool UC2UAgentModel::BuildNativeCache(const FString& GltfPath, FString& OutError
 		OutError = TEXT("could not publish agent cache metadata");
 		return false;
 	}
+	const FString FirstPersonKey = GltfPath + TEXT("|FirstPerson");
 	ModelCache.Remove(GltfPath);
-	ModelCache.Remove(GltfPath + TEXT("|FirstPerson"));
+	ModelCache.Remove(FirstPersonKey);
+	PinnedAgents.RemoveAll([&](const FPinnedAgent& Pin) { return Pin.Key == GltfPath || Pin.Key == FirstPersonKey; });
 	UE_LOG(LogC2UAgentModel, Display, TEXT("Saved original agent to UE cache: %s"), *GltfPath);
 	return true;
 }
 #endif
 
 bool UC2UAgentModel::LoadModel(const FString& GltfPath, bool bFirstPerson, TArray<FMeshBinding>& OutBindings,
-	TArray<TObjectPtr<UPoseableMeshComponent>>& OutMeshes)
+	TArray<TObjectPtr<UPoseableMeshComponent>>& OutMeshes, bool bAsyncImport)
 {
 	AActor* Owner = GetOwner();
 	if (!Owner || !Owner->GetRootComponent() || !IFileManager::Get().FileExists(*GltfPath))
@@ -691,6 +927,12 @@ bool UC2UAgentModel::LoadModel(const FString& GltfPath, bool bFirstPerson, TArra
 			UE_LOG(LogC2UAgentModel, Verbose, TEXT("Loaded original agent from UE cache: %s"), *GltfPath);
 		}
 #endif
+		if (Imported.IsEmpty() && bFirstPerson && bAsyncImport)
+		{
+			FirstPersonLoadState = EFirstPersonLoadState::Pending;
+			UC2UAgentImportTask::Request(*this, GltfPath);
+			return false;
+		}
 		if (Imported.IsEmpty() && !ImportModel(GltfPath, bFirstPerson, Imported, Error))
 		{
 			UE_LOG(LogC2UAgentModel, Warning, TEXT("%s: %s"), *GltfPath, *Error);
@@ -816,6 +1058,12 @@ void UC2UAgentModel::ApplyRifleGripFingers(const FReferenceSkeleton& Skeleton, F
 	}
 }
 
+bool UC2UAgentModel::IsWorldAppearanceCached(const FString& GltfPath)
+{
+	const auto* Meshes = ModelCache.Find(GltfPath);
+	return Meshes && HasLiveMeshes(*Meshes);
+}
+
 bool UC2UAgentModel::ApplyPose(const FString& GltfPath, const TArray<FC2UPlayerRagdollPart>& Parts,
 	const C2U::FLocomotionState* Locomotion)
 {
@@ -908,8 +1156,8 @@ bool UC2UAgentModel::ApplyPose(const FString& GltfPath, const TArray<FC2UPlayerR
 		}
 		// Sample directly into the mesh's bone buffer; the sampler overwrites it on success.
 		TArray<FTransform>& OriginalPose = Mesh.BoneSpaceTransforms;
-		float LeftDrawWeight = 0.0f;
-		if (Locomotion && C2U::SampleLocomotion(Skeleton, *Locomotion, OriginalPose, &LeftDrawWeight))
+		float LeftDrawWeight = 0.0f, ThrowWeight = 0.0f;
+		if (Locomotion && C2U::SampleLocomotion(Skeleton, *Locomotion, OriginalPose, &LeftDrawWeight, &ThrowWeight))
 		{
 			FTransform BodyWorld = GetOwner()->GetActorTransform();
 			BodyWorld.SetRotation((FQuat(FVector::UpVector, FMath::DegreesToRadians(Locomotion->BodyYawOffset))
@@ -951,7 +1199,7 @@ bool UC2UAgentModel::ApplyPose(const FString& GltfPath, const TArray<FC2UPlayerR
 				const FVector CurrentBore = AnimatedLocal.RotateVector(*BoreInRight).GetSafeNormal();
 				const FVector DesiredBore = ParentWorld.InverseTransformVectorNoScale(AimDirection).GetSafeNormal();
 				const FQuat AimCorrection = FQuat::FindBetweenNormals(CurrentBore, DesiredBore);
-				const double AimWeight = (1.0 - LeftDrawWeight) * (1.0 - ReloadWeight);
+				const double AimWeight = (1.0 - LeftDrawWeight) * (1.0 - ReloadWeight) * (1.0 - ThrowWeight);
 				OriginalPose[Wrist].SetRotation((FQuat::Slerp(FQuat::Identity, AimCorrection, AimWeight) * AnimatedLocal).GetNormalized());
 			}
 			if (!RightHandWorld)
@@ -969,7 +1217,7 @@ bool UC2UAgentModel::ApplyPose(const FString& GltfPath, const TArray<FC2UPlayerR
 			if (LeftInRight)
 			{
 				// Project both meshes onto the one weapon frame mounted to the primary right hand.
-				const double GripWeight = 1.0 - LeftDrawWeight;
+				const double GripWeight = (1.0 - LeftDrawWeight) * (1.0 - ThrowWeight);
 				const double ActiveReloadWeight = ReloadWeight * GripWeight;
 				const FTransform Grip = (*LeftInRight * *RightHandWorld).GetRelativeTransform(MeshWorld);
 				TOptional<FVector> ReloadWrist;
@@ -986,6 +1234,11 @@ bool UC2UAgentModel::ApplyPose(const FString& GltfPath, const TArray<FC2UPlayerR
 						Grip, ReloadWrist, GripWeight, ActiveReloadWeight);
 					ApplyRifleGripFingers(Skeleton, Binding, OriginalPose, GripWeight, GripWeight * (1.0 - ReloadWeight));
 				}
+			}
+			else if (HandTargets.Right && HandTargets.Grip)
+			{
+				// One-handed items still have an authored right-hand grip (including the knife ring).
+				ApplyRifleGripFingers(Skeleton, Binding, OriginalPose, (1.0 - LeftDrawWeight) * (1.0 - ThrowWeight), 0.0);
 			}
 			bPrimaryNativePose |= MeshIndex == 0;
 			Mesh.RefreshBoneTransforms();
@@ -1104,25 +1357,28 @@ bool UC2UAgentModel::ApplyPose(const FString& GltfPath, const TArray<FC2UPlayerR
 
 bool UC2UAgentModel::ApplyFirstPersonPose(const FString& GltfPath, const TArray<FC2UPlayerRagdollPart>& Parts,
 	USceneComponent& Camera, const TMap<FName, FTransform>* NativeBones,
-	const TMap<FName, FQuat>* NativeFingers)
+	const TMap<FName, FQuat>* NativeFingers, bool bAsyncImport)
 {
 	bHaveRainFrames = false;
-	if (!IsRegistered() || GltfPath.IsEmpty() || FirstPersonPath != GltfPath)
+	if (!IsRegistered() || GltfPath.IsEmpty() || FirstPersonPath != GltfPath || bFirstPersonAsyncImport != bAsyncImport)
 	{
-		DestroyMeshes(FirstPersonMeshes);
-		FirstPersonBindings.Reset();
-		FirstPersonPath.Reset();
+		ClearFirstPerson();
 		if (!IsRegistered() || GltfPath.IsEmpty())
 		{
 			return false;
 		}
 		FirstPersonPath = GltfPath;
-		if (!LoadModel(GltfPath, true, FirstPersonBindings, FirstPersonMeshes))
+		bFirstPersonAsyncImport = bAsyncImport;
+	}
+	if (FirstPersonLoadState == EFirstPersonLoadState::Unloaded)
+	{
+		FirstPersonLoadState = EFirstPersonLoadState::Failed;
+		if (LoadModel(GltfPath, true, FirstPersonBindings, FirstPersonMeshes, bAsyncImport))
 		{
-			return false;
+			FirstPersonLoadState = EFirstPersonLoadState::Ready;
 		}
 	}
-	if (FirstPersonMeshes.IsEmpty())
+	if (FirstPersonLoadState != EFirstPersonLoadState::Ready)
 	{
 		return false;
 	}
@@ -1373,6 +1629,25 @@ bool UC2UAgentModel::ShowFirstPersonBody(bool bShow)
 		}
 		if (!FirstPersonBody)
 		{
+			USkinnedAsset* Asset = Source.GetSkinnedAsset();
+			const FSkeletalMeshRenderData* RenderData = Asset ? Asset->GetResourceForRendering() : nullptr;
+			if (!RenderData)
+			{
+				continue;
+			}
+			const auto& Materials = Asset->GetMaterials();
+			TBitArray<> LowerBodyMaterials(false, Materials.Num());
+			for (int32 MaterialIndex = 0; MaterialIndex < Materials.Num(); ++MaterialIndex)
+			{
+				const FString Name = Materials[MaterialIndex].MaterialSlotName.ToString();
+				LowerBodyMaterials[MaterialIndex] = Name.Contains(TEXT("legs")) || Name.Contains(TEXT("pant"))
+					|| Name.Contains(TEXT("lower_body")) || Name.Contains(TEXT("lowerbody")) || Name.Contains(TEXT("trouser"));
+			}
+			if (LowerBodyMaterials.Find(true) == INDEX_NONE)
+			{
+				continue;
+			}
+
 			AActor* Owner = GetOwner();
 			FirstPersonBody = NewObject<UPoseableMeshComponent>(Owner, NAME_None, RF_Transient);
 			FirstPersonBody->ComponentTags.Add(TEXT("C2U.POV.Body"));
@@ -1383,18 +1658,33 @@ bool UC2UAgentModel::ShowFirstPersonBody(bool bShow)
 			FirstPersonBody->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 			FirstPersonBody->SetCanEverAffectNavigation(false);
 			FirstPersonBody->SetVisibility(false);
-			FirstPersonBody->SetSkinnedAssetAndUpdate(Source.GetSkinnedAsset());
+			FirstPersonBody->SetSkinnedAssetAndUpdate(Asset);
 			Owner->AddInstanceComponent(FirstPersonBody);
 			FirstPersonBody->RegisterComponent();
 			FirstPersonBody->SetComponentTickEnabled(false);
+			// Collapsing the spine leaves torso triangles with pelvis weights visible at
+			// the waist. Omit the upper-body sections from this owner's draw instead.
+			for (int32 LOD = 0; LOD < RenderData->LODRenderData.Num(); ++LOD)
+			{
+				const auto& Sections = RenderData->LODRenderData[LOD].RenderSections;
+				const FSkeletalMeshLODInfo* LODInfo = Asset->GetLODInfo(LOD);
+				for (int32 Section = 0; Section < Sections.Num(); ++Section)
+				{
+					const int32 Material = Sections[Section].MaterialIndex;
+					const int32 Mapped = LODInfo && LODInfo->LODMaterialMap.IsValidIndex(Section)
+						&& LODInfo->LODMaterialMap[Section] != INDEX_NONE ? LODInfo->LODMaterialMap[Section] : Material;
+					if (LowerBodyMaterials.IsValidIndex(Mapped) && !LowerBodyMaterials[Mapped])
+					{
+						FirstPersonBody->ShowMaterialSection(Material, Section, false, LOD);
+					}
+				}
+			}
 		}
-		FirstPersonBody->SetWorldTransform(Source.GetComponentTransform());
+		FTransform BodyView = Source.GetComponentTransform();
+		// Move the closed legs into the lower POV frame without changing the world model or eye.
+		BodyView.AddToTranslation(GetOwner()->GetActorForwardVector() * 11.0);
+		FirstPersonBody->SetWorldTransform(BodyView);
 		FirstPersonBody->BoneSpaceTransforms = Source.BoneSpaceTransforms;
-		// The exported body has no separate POV legs. Collapse the torso branch at the waist;
-		// the two leg branches keep their original pose, including foot plants and body yaw.
-		FTransform& UpperBody = FirstPersonBody->BoneSpaceTransforms[Binding.SpineBones.X];
-		UpperBody.SetTranslation(FVector::ZeroVector);
-		UpperBody.SetScale3D(FVector::ZeroVector);
 		FirstPersonBody->RefreshBoneTransforms();
 		FirstPersonBody->SetVisibility(true);
 		return true;
@@ -1409,9 +1699,19 @@ bool UC2UAgentModel::ShowFirstPersonBody(bool bShow)
 void UC2UAgentModel::Clear()
 {
 	ClearThirdPerson();
+	ClearFirstPerson();
+}
+
+void UC2UAgentModel::ClearFirstPerson()
+{
+	if (FirstPersonLoadState == EFirstPersonLoadState::Pending)
+	{
+		UC2UAgentImportTask::Cancel(*this);
+	}
 	DestroyMeshes(FirstPersonMeshes);
 	FirstPersonBindings.Reset();
 	FirstPersonPath.Reset();
+	FirstPersonLoadState = EFirstPersonLoadState::Unloaded;
 	bHaveRainFrames = false;
 }
 

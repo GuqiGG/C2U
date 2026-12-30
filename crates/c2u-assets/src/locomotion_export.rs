@@ -1,4 +1,4 @@
-//! Export the original third-person base locomotion clips from local CS2 assets.
+//! Export the original third-person locomotion and action clips from local CS2 assets.
 
 use crate::Cs2Install;
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,10 @@ const DRAW_CLIPS: &[(&str, &str, &str)] = &[
 pub struct WorldDrawClips {
     standing: String,
     crouched: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    throw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    throw_crouch: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -102,7 +106,7 @@ pub fn default_locomotion_cache_root() -> PathBuf {
     crate::default_cache_root().with_file_name("locomotion")
 }
 
-/// Export ground, air, turn, and weapon draw clips from the local worldmodel graphs.
+/// Export ground, air, turn, weapon draw, and grenade throw clips from the local worldmodel graphs.
 /// Manifest paths are relative to the supplied cache directory and use slashes.
 pub fn export_locomotion(
     cs2: &Cs2Install,
@@ -229,7 +233,13 @@ impl LocomotionManifest {
         let draws = self
             .draws
             .values()
-            .flat_map(|draw| [(&draw.standing, true), (&draw.crouched, true)]);
+            .flat_map(|draw| {
+                [&draw.standing, &draw.crouched]
+                    .into_iter()
+                    .chain(draw.throw.iter())
+                    .chain(draw.throw_crouch.iter())
+                    .map(|path| (path, true))
+            });
         locomotion.chain(draws)
     }
 
@@ -319,6 +329,8 @@ fn clip_paths(generation: &str) -> BTreeMap<String, BTreeMap<String, String>> {
 }
 
 fn draw_paths(generation: &str) -> BTreeMap<String, WorldDrawClips> {
+    // The worldmodel grenade graph shares the standing/crouched far throws with Molotov.
+    let throws = format!("{generation}/animation/anims/world/grenade/_default_grenade");
     DRAW_CLIPS
         .iter()
         .map(|&(weapon, dir, suffix)| {
@@ -330,9 +342,16 @@ fn draw_paths(generation: &str) -> BTreeMap<String, WorldDrawClips> {
                 "knife_t" => format!("{generation}/animation/anims/world/knife/default_ct/draw_crouch_default_ct.gltf"),
                 _ => format!("{folder}/draw_crouch_{suffix}.gltf"),
             };
+            let has_throw = matches!(weapon, "grenade" | "molotov");
             (weapon.to_owned(), WorldDrawClips {
                 standing: format!("{folder}/draw_{suffix}.gltf"),
                 crouched,
+                throw: if weapon == "c4" { Some(format!("{folder}/planting.gltf")) } else {
+                    has_throw.then(|| format!("{throws}/throw_overhand_grenade.gltf"))
+                },
+                throw_crouch: if weapon == "c4" { Some(format!("{folder}/planting_crouch.gltf")) } else {
+                    has_throw.then(|| format!("{throws}/crouch_throw_far_grenade.gltf"))
+                },
             })
         })
         .collect()

@@ -42,6 +42,20 @@ powershell -ExecutionPolicy Bypass -File scripts/play.ps1 -Demo path\to\match.de
 Shift 加速；K 暂停，J/L 后退/前进 5 秒，[ ] 调播放速度；1～0 切到第 N 名玩家的第一人称，F 回到自由视角；
 T/G 调时间（按住连续调），V 开关云，U 切换暴雨，H 隐藏提示。按 Tab 或 M 操作左下角磨砂面板，可导入本机 `.dem`、选择地图预览、跳到上一或下一回合，以及单独控制 Lumen、硬件光追、命中点光照和地图灯。用 `-noraytracing` 启动后，启用硬件光追需要移除该参数并重启。
 
+**提前准备地图光照缓存**：已有原生地图包时可运行以下命令。
+
+```powershell
+powershell -ExecutionPolicy Bypass -Command '& scripts/bake-native.ps1 -Map "$env:LOCALAPPDATA/C2U/maps/de_mirage/de_mirage.gltf" -Scene target/play/spirit-vs-heroic-m2-mirage.c2u -Stage MapLighting'
+```
+
+该步骤会等待 UE 完成网格距离场和 Lumen 网格卡片，并使用本机 UE 派生数据缓存供出片调用。首次生成原生地图包时，可将阶段改为 `-Stage Map,MapLighting`。 [烘焙脚本](scripts/bake-native.ps1)
+
+批量准备 Dust II、Nuke 和 Anubis 的地图光照缓存。关闭 C2U 查看器后执行，脚本会逐张复用或生成原生地图包，再完成光照预热。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/bake-map-lighting.ps1
+```
+
 在编辑器里回放：先用 `c2u map <地图名>` 导出地图，再用 UE 5.8 打开 `renderer/C2URenderer.uproject`，
 在关卡里放一个 `C2U Replay Actor`，把 `Scene File` 设为转换好的 `.c2u` 文件，点 Play。地图会按场景里的地图名自动加载。
 

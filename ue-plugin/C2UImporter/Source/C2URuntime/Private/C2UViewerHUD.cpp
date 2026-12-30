@@ -18,6 +18,7 @@
 #include "Fonts/FontMeasure.h"
 #include "Framework/Application/SlateApplication.h"
 #include "ImageUtils.h"
+#include "Layout/Clipping.h"
 #include "Misc/Paths.h"
 #include "Rendering/DrawElements.h"
 #include "Rendering/SlateRenderer.h"
@@ -68,6 +69,7 @@ public:
 		SLATE_ARGUMENT(AC2UViewerHUD*, HUD)
 		SLATE_ARGUMENT(AC2UPlayerController*, Controller)
 		SLATE_ARGUMENT(FString, ImageRoot)
+		SLATE_ARGUMENT(bool, KillFeedOnly)
 	SLATE_END_ARGS()
 
 	void Construct(const FArguments& Args)
@@ -75,6 +77,7 @@ public:
 		HUD = Args._HUD;
 		Controller = Args._Controller;
 		ImageRoot = Args._ImageRoot;
+		bKillFeedOnly = Args._KillFeedOnly;
 	}
 
 	virtual bool ComputeVolatility() const override { return true; }
@@ -92,36 +95,35 @@ public:
 			return Layer;
 		}
 
-		if (ScoreReplay.Get() != Replay || ScoreScene != Scene)
-		{
-			ScoreTimeline.Build(*Scene);
-			ScoreReplay = Replay;
-			ScoreScene = Scene;
-		}
+		const AC2UGameMode* Mode = bKillFeedOnly ? PC->GetWorld()->GetAuthGameMode<AC2UGameMode>() : nullptr;
+		const float MotionBlurScale = Mode ? Mode->GetRecordedMotionBlurScale() : 1.f;
 		const double Tick = Replay->GetPlaybackTick();
 		const int32 Viewed = FindViewedPlayer(*Replay, *PC);
 		const auto Rows = C2U::SampleReplayKillFeed(*Scene, Tick, Viewed);
 
 		const FVector2f Bounds = UE::Slate::CastToVector2f(Geometry.GetLocalSize());
 		const float Unit = FMath::Clamp(Bounds.Y / 1080.f, 0.55f, 3.f);
-		const float Right = Bounds.X - 20.f * Unit;
-		const float RowHeight = 29.f * Unit;
-		const float Gap = 7.f * Unit;
-		const float Padding = 9.f * Unit;
-		const float IconHeight = 20.f * Unit;
-		const float MaxNameWidth = FMath::Clamp((Bounds.X - 160.f * Unit) * 0.4f, 20.f * Unit, 220.f * Unit);
+		// Leave space on the right for the entrance and its trail.
+		const float RightInset = FMath::Min(64.f * Unit, Bounds.X * 0.08f);
+		const float Right = Bounds.X - RightInset;
+		const float RowHeight = 31.f * Unit;
+		const float Gap = 4.f * Unit;
+		const float Padding = 12.f * Unit;
+		const float IconHeight = 24.f * Unit;
+		const float MaxNameWidth = FMath::Clamp((Bounds.X - 230.f * Unit) / 3.f, 20.f * Unit, 160.f * Unit);
 		const FSlateFontInfo Font = C2UUi::Font(FMath::Max(8, FMath::RoundToInt(13.f * Unit)), C2UUi::EWeight::Bold);
+		const FSlateFontInfo KillFont = FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), FMath::Max(8, FMath::RoundToInt(12.f * Unit)));
 		const TSharedRef<FSlateFontMeasure> FontMeasure = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
-		const auto Measure = [&FontMeasure, &Font](const FString& Text)
+		const auto Measure = [&FontMeasure](const FString& Text, const FSlateFontInfo& Style)
 		{
-			return FVector2f(FontMeasure->Measure(FStringView(Text), Font));
+			return FVector2f(FontMeasure->Measure(FStringView(Text), Style));
 		};
-		const auto ClipName = [&Measure, MaxNameWidth](FString Name)
+		const auto ClipName = [&Measure, MaxNameWidth](FString Name, const FSlateFontInfo& Style)
 		{
 			Name.ReplaceInline(TEXT("\r"), TEXT(" "));
 			Name.ReplaceInline(TEXT("\n"), TEXT(" "));
 			Name.ReplaceInline(TEXT("\t"), TEXT(" "));
-			if (Name.Len() <= 64 && Measure(Name).X <= MaxNameWidth)
+			if (Name.Len() <= 64 && Measure(Name, Style).X <= MaxNameWidth)
 			{
 				return Name;
 			}
@@ -132,7 +134,7 @@ public:
 					continue;
 				}
 				FString ShortName = Name.Left(Count) + TEXT("\u2026");
-				if (Measure(ShortName).X <= MaxNameWidth)
+				if (Measure(ShortName, Style).X <= MaxNameWidth)
 				{
 					return ShortName;
 				}
@@ -140,77 +142,98 @@ public:
 			return FString(TEXT("\u2026"));
 		};
 		const auto Box = [&Geometry, &DrawElements](int32 BoxLayer, const FSlateBrush& Brush,
-			float X, float Y, float Width, float Height, FLinearColor Tint)
+			float X, float Y, float Width, float Height, FLinearColor Tint, ESlateDrawEffect Effects = ESlateDrawEffect::None)
 		{
 			FSlateDrawElement::MakeBox(DrawElements, BoxLayer,
 				Geometry.ToPaintGeometry(FVector2f(Width, Height), FSlateLayoutTransform(FVector2f(X, Y))),
-				&Brush, ESlateDrawEffect::None, Tint);
+				&Brush, Effects, Tint);
 		};
 
-		static const FSlateRoundedBoxBrush Background(FLinearColor::White, 5.f);
-		if (ScoreTimeline.HasResults())
+		if (!bKillFeedOnly)
 		{
-			const auto Score = ScoreTimeline.Sample(Tick);
-			const float CellWidth = 72.f * Unit;
-			const float Height = 32.f * Unit;
-			const float Top = 18.f * Unit;
-			const float Center = Bounds.X * 0.5f;
-			Box(Layer, Background, Center - CellWidth, Top, 2.f * CellWidth, Height,
-				FLinearColor(0.017f, 0.025f, 0.037f, 0.89f));
-			const auto DrawSide = [&](const FString& Text, float Mid, uint8 Team)
+			if (ScoreReplay.Get() != Replay || ScoreScene != Scene)
 			{
-				const FVector2f Size = Measure(Text);
-				const FVector2f Position(Mid - Size.X * 0.5f, Top + (Height - Size.Y) * 0.5f);
-				FSlateDrawElement::MakeText(DrawElements, Layer + 1,
-					Geometry.ToPaintGeometry(Size, FSlateLayoutTransform(Position)), Text, Font,
-					ESlateDrawEffect::None, TeamColor(Team));
-			};
-			DrawSide(FString::Printf(TEXT("T  %d"), Score.T), Center - CellWidth * 0.5f, 2);
-			DrawSide(FString::Printf(TEXT("CT  %d"), Score.CT), Center + CellWidth * 0.5f, 3);
-		}
-		const auto Players = Replay->GetProxies();
-		const AC2UPlayerProxy* Watched = Players.IsValidIndex(Viewed) ? Players[Viewed] : nullptr;
-		const bool bDeathView = Watched && PC->GetViewTarget() != Watched;
-		const FString Caption = Watched ? (bDeathView ? TEXT("阵亡视角") : TEXT("正在观战")) : TEXT("镜头");
-		const FString Name = Watched ? ClipName(Watched->PlayerName) : FString(TEXT("自由视角"));
-		const uint8 Team = Watched && static_cast<size_t>(Viewed) < Scene->Players.size()
-			? C2U::SamplePlayer(Scene->Players[Viewed], Tick).Team : 0;
-		const float CardWidth = FMath::Min(280.f * Unit, Bounds.X - 24.f * Unit);
-		const float CardHeight = 61.f * Unit;
-		const float CardX = (Bounds.X - CardWidth) * 0.5f;
-		// Above the playback bar (SC2UReplayTimeline), which is up to ~170 px tall with the panel open.
-		// A clip recording has no bar: the card sits near the bottom edge, as in CS2.
-		const float CardY = Bounds.Y - CardHeight - (AC2UGameMode::IsRecordingProcess() ? 40.f * Unit : 186.f);
-		if (CardWidth > 48.f * Unit && CardY >= 0.f)
-		{
-			Box(Layer, Background, CardX, CardY, CardWidth, CardHeight, FLinearColor(0.03f, 0.04f, 0.055f, 0.72f));
-			const FSlateFontInfo CaptionFont = C2UUi::Font(FMath::Max(7, FMath::RoundToInt(10.f * Unit)));
-			const FSlateFontInfo NameFont = C2UUi::Font(FMath::Max(10, FMath::RoundToInt(19.f * Unit)), C2UUi::EWeight::Bold);
-			const auto DrawLabel = [&](FString Text, const FSlateFontInfo& Style, float Offset, FLinearColor Color)
+				ScoreTimeline.Build(*Scene);
+				ScoreReplay = Replay;
+				ScoreScene = Scene;
+			}
+			static const FSlateRoundedBoxBrush Background(FLinearColor::White, 5.f);
+			if (ScoreTimeline.HasResults())
 			{
-				const float MaxWidth = CardWidth - 24.f * Unit;
-				const auto SizeOf = [&](const FString& Value) { return FVector2f(FontMeasure->Measure(FStringView(Value), Style)); };
-				const FString Original = Text;
-				for (int32 Length = Original.Len(); Length > 0 && SizeOf(Text).X > MaxWidth; )
+				const auto Score = ScoreTimeline.Sample(Tick);
+				const float CellWidth = 72.f * Unit;
+				const float Height = 32.f * Unit;
+				const float Top = 18.f * Unit;
+				const float Center = Bounds.X * 0.5f;
+				Box(Layer, Background, Center - CellWidth, Top, 2.f * CellWidth, Height,
+					FLinearColor(0.017f, 0.025f, 0.037f, 0.89f));
+				const auto DrawSide = [&](const FString& Text, float Mid, uint8 Team)
 				{
-					--Length;
-					if (Length > 0 && (Original[Length - 1] >= 0xd800 && Original[Length - 1] <= 0xdbff)) { --Length; }
-					Text = Original.Left(Length) + TEXT("\u2026");
-				}
-				const FVector2f Size = SizeOf(Text);
-				if (Size.X <= MaxWidth)
+					const FVector2f Size = Measure(Text, Font);
+					const FVector2f Position(Mid - Size.X * 0.5f, Top + (Height - Size.Y) * 0.5f);
+					FSlateDrawElement::MakeText(DrawElements, Layer + 1,
+						Geometry.ToPaintGeometry(Size, FSlateLayoutTransform(Position)), Text, Font,
+						ESlateDrawEffect::None, TeamColor(Team));
+				};
+				DrawSide(FString::Printf(TEXT("T  %d"), Score.T), Center - CellWidth * 0.5f, 2);
+				DrawSide(FString::Printf(TEXT("CT  %d"), Score.CT), Center + CellWidth * 0.5f, 3);
+			}
+			const auto Players = Replay->GetProxies();
+			const AC2UPlayerProxy* Watched = Players.IsValidIndex(Viewed) ? Players[Viewed] : nullptr;
+			const bool bDeathView = Watched && PC->GetViewTarget() != Watched;
+			const FString Caption = Watched ? (bDeathView ? TEXT("阵亡视角") : TEXT("正在观战")) : TEXT("镜头");
+			const FString Name = Watched ? ClipName(Watched->PlayerName, Font) : FString(TEXT("自由视角"));
+			const uint8 Team = Watched && static_cast<size_t>(Viewed) < Scene->Players.size()
+				? C2U::SamplePlayer(Scene->Players[Viewed], Tick).Team : 0;
+			const float CardWidth = FMath::Min(280.f * Unit, Bounds.X - 24.f * Unit);
+			const float CardHeight = 61.f * Unit;
+			const float CardX = (Bounds.X - CardWidth) * 0.5f;
+			// Above the playback bar (SC2UReplayTimeline), which is up to ~170 px tall with the panel open.
+			const float CardY = Bounds.Y - CardHeight - 186.f;
+			if (CardWidth > 48.f * Unit && CardY >= 0.f)
+			{
+				Box(Layer, Background, CardX, CardY, CardWidth, CardHeight, FLinearColor(0.03f, 0.04f, 0.055f, 0.72f));
+				const FSlateFontInfo CaptionFont = C2UUi::Font(FMath::Max(7, FMath::RoundToInt(10.f * Unit)));
+				const FSlateFontInfo NameFont = C2UUi::Font(FMath::Max(10, FMath::RoundToInt(19.f * Unit)), C2UUi::EWeight::Bold);
+				const auto DrawLabel = [&](FString Text, const FSlateFontInfo& Style, float Offset, FLinearColor Color)
 				{
-					FSlateDrawElement::MakeText(DrawElements, Layer + 1, Geometry.ToPaintGeometry(Size,
-						FSlateLayoutTransform(FVector2f(CardX + (CardWidth - Size.X) * 0.5f, CardY + Offset * Unit))),
-						Text, Style, ESlateDrawEffect::None, Color);
-				}
-			};
-			DrawLabel(Caption, CaptionFont, 9.f, FLinearColor(0.62f, 0.67f, 0.72f));
-			DrawLabel(Name, NameFont, 24.f, TeamColor(Team));
+					const float MaxWidth = CardWidth - 24.f * Unit;
+					const auto SizeOf = [&](const FString& Value) { return FVector2f(FontMeasure->Measure(FStringView(Value), Style)); };
+					const FString Original = Text;
+					for (int32 Length = Original.Len(); Length > 0 && SizeOf(Text).X > MaxWidth; )
+					{
+						--Length;
+						if (Length > 0 && (Original[Length - 1] >= 0xd800 && Original[Length - 1] <= 0xdbff)) { --Length; }
+						Text = Original.Left(Length) + TEXT("\u2026");
+					}
+					const FVector2f Size = SizeOf(Text);
+					if (Size.X <= MaxWidth)
+					{
+						FSlateDrawElement::MakeText(DrawElements, Layer + 1, Geometry.ToPaintGeometry(Size,
+							FSlateLayoutTransform(FVector2f(CardX + (CardWidth - Size.X) * 0.5f, CardY + Offset * Unit))),
+							Text, Style, ESlateDrawEffect::None, Color);
+					}
+				};
+				DrawLabel(Caption, CaptionFont, 9.f, FLinearColor(0.62f, 0.67f, 0.72f));
+				DrawLabel(Name, NameFont, 24.f, TeamColor(Team));
+			}
 		}
-		float Y = 64.f * Unit;
-		for (const C2U::FReplayKill& Row : Rows)
+		if (Rows.IsEmpty())
 		{
+			return Layer + 1;
+		}
+		DrawElements.PushClip(FSlateClippingZone(Geometry));
+		const auto DeathNoticeTeamColor = [](uint8 Team)
+		{
+			return FLinearColor(Team == 2 ? FColor(234, 190, 84) : Team == 3 ? FColor(111, 156, 230) : FColor::White);
+		};
+		const FSlateRoundedBoxBrush Notice(FLinearColor::White, 3.f * Unit);
+		float Y = 75.f * Unit;
+		// Sampling walks backwards to bound the search, while Panorama stacks new notices below older ones.
+		for (int32 RowIndex = Rows.Num() - 1; RowIndex >= 0; --RowIndex)
+		{
+			const C2U::FReplayKill& Row = Rows[RowIndex];
+			const FSlateFontInfo& Style = Row.bViewedKiller ? KillFont : Font;
 			struct FPart
 			{
 				FString Text;
@@ -218,77 +241,144 @@ public:
 				FVector2f Size = FVector2f::ZeroVector;
 				FLinearColor Color = FLinearColor::White;
 			};
-			TArray<FPart, TInlineAllocator<4>> Parts;
-			const auto AddText = [&Parts, &Measure](const FString& Text, FLinearColor Color)
+			TArray<FPart, TInlineAllocator<16>> Parts;
+			const auto AddText = [&Parts, &Measure, &Style](const FString& Text, FLinearColor Color)
 			{
 				if (!Text.IsEmpty())
 				{
-					Parts.Add({Text, nullptr, Measure(Text), Color});
+					Parts.Add({Text, nullptr, Measure(Text, Style), Color});
 				}
 			};
-			const auto AddIcon = [&Parts, &AddText, IconHeight, Unit](const FSlateVectorImageBrush* Icon, const FString& Fallback)
+			const auto AddIcon = [&Parts, &AddText, IconHeight](const FSlateVectorImageBrush* Icon, const FString& Fallback = FString())
 			{
 				if (Icon)
 				{
 					const FVector2f NativeSize = UE::Slate::CastToVector2f(Icon->ImageSize);
-					const float Scale = FMath::Min(94.f * Unit / NativeSize.X, IconHeight / NativeSize.Y);
-					Parts.Add({FString(), Icon, NativeSize * Scale, FLinearColor::White});
+					Parts.Add({FString(), Icon, NativeSize * (IconHeight / NativeSize.Y), FLinearColor::White});
 				}
 				else
 				{
-					AddText(Fallback, FLinearColor(FColor(210, 217, 226)));
+					AddText(Fallback, FLinearColor::White);
+				}
+			};
+			const auto AddModifier = [this, &AddIcon](bool bShow, const TCHAR* Filename)
+			{
+				if (bShow)
+				{
+					AddIcon(LoadIcon(FString(TEXT("hud/deathnotice/")) + Filename));
 				}
 			};
 
-			AddText(ClipName(Row.Attacker), TeamColor(Row.AttackerTeam));
-			if (Row.bSuicide)
+			AddModifier(Row.bRevenge, TEXT("revenge.svg"));
+			AddModifier(Row.bDominated, TEXT("domination.svg"));
+			AddModifier(Row.bAttackerBlind, TEXT("blind_kill.svg"));
+			AddText(ClipName(Row.Attacker, Style), DeathNoticeTeamColor(Row.AttackerTeam));
+			if (!Row.Assister.IsEmpty())
 			{
-				AddIcon(LoadIcon(TEXT("hud/deathnotice/icon_suicide.svg")), TEXT("\u00b7"));
+				AddText(TEXT("+"), FLinearColor::White);
+				if (Row.bFlashAssist)
+				{
+					AddIcon(LoadIcon(TEXT("icons/equipment/flashbang_assist.svg")));
+				}
+				AddText(ClipName(Row.Assister, Style), DeathNoticeTeamColor(Row.AssisterTeam));
 			}
-			else
+			AddModifier(Row.bAttackerInAir, TEXT("inairkill.svg"));
+			if (!Row.bSuicide)
 			{
 				const FSlateVectorImageBrush* Weapon = Row.WeaponIcon.IsEmpty() ? nullptr
 					: LoadIcon(TEXT("icons/equipment/") + Row.WeaponIcon + TEXT(".svg"));
 				const FString WeaponText = Row.WeaponIcon.IsEmpty() ? FString(TEXT("\u00b7")) : Row.WeaponIcon.Left(16).ToUpper();
 				AddIcon(Weapon, WeaponText);
 			}
+			AddModifier(Row.bNoScope, TEXT("noscope.svg"));
+			AddModifier(Row.bThroughSmoke, TEXT("smoke_kill.svg"));
+			AddModifier(Row.bPenetrated, TEXT("penetrate.svg"));
 			if (Row.bHeadshot)
 			{
 				AddIcon(LoadIcon(TEXT("hud/deathnotice/icon_headshot.svg")), TEXT("HS"));
 			}
-			AddText(ClipName(Row.Victim), TeamColor(Row.VictimTeam));
+			if (Row.bSuicide)
+			{
+				AddIcon(LoadIcon(TEXT("hud/deathnotice/icon_suicide.svg")), TEXT("\u00b7"));
+			}
+			AddText(ClipName(Row.Victim, Style), DeathNoticeTeamColor(Row.VictimTeam));
 
 			float Width = Padding * 2.f + Gap * (Parts.Num() - 1);
 			for (const FPart& Part : Parts)
 			{
 				Width += Part.Size.X;
 			}
-			const float Left = Right - Width;
-			const FLinearColor PanelColor = Row.bViewedPlayerInvolved
-				? FLinearColor(0.036f, 0.055f, 0.076f, 0.93f * Row.Opacity)
-				: FLinearColor(0.017f, 0.025f, 0.037f, 0.81f * Row.Opacity);
-			Box(Layer, Background, Left, Y, Width, RowHeight, PanelColor);
-			float X = Left + Padding;
-			for (const FPart& Part : Parts)
+			constexpr double EntryDuration = 0.24;
+			const float Remaining = static_cast<float>(1.0 - FMath::Clamp(Row.AgeSeconds / EntryDuration, 0.0, 1.0));
+			const float RemainingSquared = FMath::Square(Remaining);
+			const float EntryOffset = (Width + RightInset + 2.f * Unit) * RemainingSquared * Remaining;
+			const float Left = Right - Width + EntryOffset;
+			const ESlateDrawEffect Effects = Remaining > 0.f ? ESlateDrawEffect::NoPixelSnapping : ESlateDrawEffect::None;
+			const FLinearColor PanelColor = Row.bViewedVictim ? FLinearColor(FColor(99, 6, 6, 210))
+				: FLinearColor(0.f, 0.f, 0.f, Row.bViewedKiller ? 231.f / 255.f : 160.f / 255.f);
+			const auto DrawPanel = [&](int32 PanelLayer, float PanelX, float Opacity)
 			{
-				FLinearColor Tint = Part.Color;
-				Tint.A *= Row.Opacity;
-				const float Top = Y + (RowHeight - Part.Size.Y) * 0.5f;
-				if (Part.Icon)
+				const FLinearColor Tint = PanelColor.CopyWithNewOpacity(PanelColor.A * Opacity);
+				if (Row.bViewedKiller)
 				{
-					Box(Layer + 1, *Part.Icon, X, Top, Part.Size.X, Part.Size.Y, Tint);
+					FLinearColor BorderColor(FColor(225, 0, 0));
+					BorderColor.A = Opacity;
+					const FSlateRoundedBoxBrush KillerNotice(FLinearColor::White, 3.f * Unit, BorderColor, 2.f * Unit);
+					Box(PanelLayer, KillerNotice, PanelX, Y, Width, RowHeight, Tint, Effects);
 				}
 				else
 				{
-					FSlateDrawElement::MakeText(DrawElements, Layer + 1,
-						Geometry.ToPaintGeometry(Part.Size, FSlateLayoutTransform(FVector2f(X, Top))),
-						Part.Text, Font, ESlateDrawEffect::None, Tint);
+					Box(PanelLayer, Notice, PanelX, Y, Width, RowHeight, Tint, Effects);
 				}
-				X += Part.Size.X + Gap;
+			};
+			const auto DrawParts = [&](int32 PartLayer, float PartLeft, float Opacity, bool bDrawShadow)
+			{
+				float X = PartLeft + Padding;
+				for (const FPart& Part : Parts)
+				{
+					const FLinearColor Tint = Part.Color.CopyWithNewOpacity(Part.Color.A * Opacity);
+					const float Top = Y + (RowHeight - Part.Size.Y) * 0.5f;
+					if (Part.Icon)
+					{
+						Box(PartLayer, *Part.Icon, X, Top - Unit, Part.Size.X, Part.Size.Y, Tint, Effects);
+					}
+					else
+					{
+						const FVector2f Position(X, Top + Unit);
+						if (bDrawShadow)
+						{
+							FSlateDrawElement::MakeText(DrawElements, PartLayer - 1,
+								Geometry.ToPaintGeometry(Part.Size, FSlateLayoutTransform(Position + FVector2f(Unit, Unit))),
+								Part.Text, Style, Effects, FLinearColor(0.f, 0.f, 0.f, Opacity));
+						}
+						FSlateDrawElement::MakeText(DrawElements, PartLayer,
+							Geometry.ToPaintGeometry(Part.Size, FSlateLayoutTransform(Position)), Part.Text, Style, Effects, Tint);
+					}
+					X += Part.Size.X + Gap;
+				}
+			};
+
+			// The speed of the cubic slide falls with the square of the remaining time.
+			// Paint only to the right of the leading row and taper the sample weights with distance.
+			const float TrailLength = 44.f * Unit * RemainingSquared * MotionBlurScale;
+			if (TrailLength > Unit && Left < Bounds.X)
+			{
+				constexpr int32 TrailSamples = 7;
+				for (int32 Index = TrailSamples; Index > 0; --Index)
+				{
+					const float Fraction = static_cast<float>(Index) / TrailSamples;
+					const float SampleLeft = Left + TrailLength * Fraction;
+					const float Opacity = Row.Opacity * Remaining * FMath::Lerp(0.20f, 0.025f, Fraction);
+					DrawPanel(Layer + 1, SampleLeft, Opacity);
+					DrawParts(Layer + 3, SampleLeft, Opacity, false);
+				}
 			}
-			Y += RowHeight + 4.f * Unit;
+			DrawPanel(Layer + 2, Left, Row.Opacity);
+			DrawParts(Layer + 5, Left, Row.Opacity, true);
+			Y += RowHeight + 3.f * Unit;
 		}
-		return Layer + 1;
+		DrawElements.PopClip();
+		return Layer + 5;
 	}
 
 private:
@@ -306,6 +396,7 @@ private:
 		const FVector2f Size = C2U::HudSvgSize(Path);
 		if (Size.X <= 0.f || Size.Y <= 0.f)
 		{
+			Icons.Add(RelativePath);
 			return nullptr;
 		}
 		return Icons.Add(RelativePath, MakeUnique<FSlateVectorImageBrush>(Path, Size)).Get();
@@ -314,6 +405,7 @@ private:
 	TWeakObjectPtr<AC2UViewerHUD> HUD;
 	TWeakObjectPtr<AC2UPlayerController> Controller;
 	FString ImageRoot;
+	bool bKillFeedOnly = false;
 	mutable TWeakObjectPtr<AC2UReplayActor> ScoreReplay;
 	mutable const C2U::FScene* ScoreScene = nullptr;
 	mutable C2U::FReplayScoreTimeline ScoreTimeline;
@@ -321,7 +413,7 @@ private:
 };
 }
 
-void AC2UViewerHUD::InitializeReplayHUD(AC2UPlayerController& Controller)
+void AC2UViewerHUD::InitializeReplayHUD(AC2UPlayerController& Controller, bool bKillFeedOnly)
 {
 	ULocalPlayer* Player = Controller.GetLocalPlayer();
 	if (!Player || !Player->ViewportClient)
@@ -329,11 +421,14 @@ void AC2UViewerHUD::InitializeReplayHUD(AC2UPlayerController& Controller)
 		return;
 	}
 	const FString ImageRoot = C2U::LoadLocalHudImages();
-	ScopeCircle = LoadScopeTexture(ImageRoot, TEXT("scope_circle_png.png"));
-	ScopeLens = LoadScopeTexture(ImageRoot, TEXT("scope_lens_tga.png"));
-	ScopeBlur = LoadScopeTexture(ImageRoot, TEXT("scope_line_blur_tga.png"));
-	bLoadedScopeAssets = true;
-	ReplayOverlay = SNew(SC2UReplayOverlay).HUD(this).Controller(&Controller).ImageRoot(ImageRoot).Visibility(EVisibility::HitTestInvisible);
+	if (!bKillFeedOnly)
+	{
+		ScopeCircle = LoadScopeTexture(ImageRoot, TEXT("scope_circle_png.png"));
+		ScopeLens = LoadScopeTexture(ImageRoot, TEXT("scope_lens_tga.png"));
+		ScopeBlur = LoadScopeTexture(ImageRoot, TEXT("scope_line_blur_tga.png"));
+	}
+	ReplayOverlay = SNew(SC2UReplayOverlay).HUD(this).Controller(&Controller).ImageRoot(ImageRoot)
+		.KillFeedOnly(bKillFeedOnly).Visibility(EVisibility::HitTestInvisible);
 	OverlayPlayer = Player;
 	Player->ViewportClient->AddViewportWidgetForPlayer(Player, ReplayOverlay.ToSharedRef(), 5);
 }
@@ -351,9 +446,19 @@ void AC2UViewerHUD::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 void AC2UViewerHUD::DrawHUD()
 {
-	Super::DrawHUD();
 	APlayerController* OwningController = GetOwningPlayerController();
 	AC2UPlayerController* Controller = Cast<AC2UPlayerController>(OwningController);
+	const AC2UReplayActor* Replay = Controller ? Controller->Replay() : nullptr;
+	const bool bKillFeedOnly = AC2UGameMode::IsRecordingProcess();
+	if (bKillFeedOnly)
+	{
+		if (!ReplayOverlay && IsValid(Replay) && Replay->GetScene())
+		{
+			InitializeReplayHUD(*Controller, true);
+		}
+		return;
+	}
+	Super::DrawHUD();
 	const AC2UPlayerProxy* Player = OwningController ? Cast<AC2UPlayerProxy>(OwningController->GetViewTarget()) : nullptr;
 	if (!Canvas || Canvas->ClipX <= 0.f || Canvas->ClipY <= 0.f)
 	{
@@ -395,10 +500,9 @@ void AC2UViewerHUD::DrawHUD()
 		}
 		return;
 	}
-	const AC2UReplayActor* Replay = Controller ? Controller->Replay() : nullptr;
-	if (IsValid(Replay) && Replay->GetScene() && !bLoadedScopeAssets)
+	if (!ReplayOverlay && IsValid(Replay) && Replay->GetScene())
 	{
-		InitializeReplayHUD(*Controller);
+		InitializeReplayHUD(*Controller, false);
 	}
 	if (!Player || Player->IsHidden())
 	{

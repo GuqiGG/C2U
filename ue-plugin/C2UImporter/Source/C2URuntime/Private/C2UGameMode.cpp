@@ -1,4 +1,7 @@
 #include "C2UGameMode.h"
+#include "Camera/PlayerCameraManager.h"
+#include "Components/PostProcessComponent.h"
+#include "Materials/MaterialInterface.h"
 #include "Engine/Texture2D.h"
 #include "ImageUtils.h"
 #include "C2UWeaponModel.h"
@@ -48,6 +51,7 @@ constexpr const TCHAR* LumenReflections = TEXT("r.Lumen.Reflections.Allow");
 constexpr const TCHAR* LumenHWRT = TEXT("r.Lumen.HardwareRayTracing");
 constexpr const TCHAR* HitLighting = TEXT("r.Lumen.HardwareRayTracing.LightingMode");
 constexpr const TCHAR* ViewerSettings = TEXT("C2U.Viewer");
+constexpr const TCHAR* WaxyWetReflectionsSetting = TEXT("WaxyWetReflections");
 
 IConsoleVariable* FindRenderSetting(const TCHAR* Name)
 {
@@ -175,13 +179,14 @@ void AC2UGameMode::StartPlay()
 
 	// Weapon skins import in the background in the viewer, so a weapon switch never stalls
 	// playback (tests and clip export keep synchronous imports for exact frames).
-	// The viewer runs at up to 60 fps (a recording steps its own fixed 1/30 s frames).
+	// Keep the viewer uncapped. Recording uses the selected fixed time step.
 	if (!IsRecordingProcess())
 	{
 		if (IConsoleVariable* MaxFps = IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS")))
 		{
-			MaxFps->Set(60.f, ECVF_SetByGameSetting);
+			MaxFps->Set(0.f, ECVF_SetByConsole);
 		}
+		SetRenderSetting(TEXT("r.VSync"), 0);
 	}
 	// A recording keeps synchronous imports, so every frame shows the final models.
 	UC2UWeaponModel::SetAsyncImports(!IsRecordingProcess());
@@ -192,10 +197,20 @@ void AC2UGameMode::StartPlay()
 		FParse::Value(FCommandLine::Get(), TEXT("C2UStart="), RecordStart);
 		FParse::Value(FCommandLine::Get(), TEXT("C2USeconds="), RecordSeconds);
 		FParse::Value(FCommandLine::Get(), TEXT("C2UPov="), RecordPov);
+		FParse::Value(FCommandLine::Get(), TEXT("C2UFps="), RecordFps);
+		bRecordStylized = FParse::Param(FCommandLine::Get(), TEXT("C2UStylizedClip"));
+		FParse::Value(FCommandLine::Get(), TEXT("C2URecordWidth="), RecordResolution.X);
+		FParse::Value(FCommandLine::Get(), TEXT("C2URecordHeight="), RecordResolution.Y);
+		if (RecordFps < 1 || RecordFps > 120)
+		{
+			UE_LOG(LogTemp, Error, TEXT("C2U movie: invalid recording frame rate %d"), RecordFps);
+			FPlatformMisc::RequestExitWithStatus(false, 2);
+			return;
+		}
 		IFileManager::Get().MakeDirectory(*RecordDir, true);
 		// Game time advances exactly one video frame per engine frame, however long it renders.
 		FApp::SetUseFixedTimeStep(true);
-		FApp::SetFixedDeltaTime(1.0 / 30.0);
+		FApp::SetFixedDeltaTime(1.0 / RecordFps);
 		RecordWrites = MakeShared<TAtomic<int32>, ESPMode::ThreadSafe>(0);
 		RecordWriteFailed = MakeShared<TAtomic<bool>, ESPMode::ThreadSafe>(false);
 		RecordShotHandle = UGameViewportClient::OnScreenshotCaptured().AddUObject(this, &AC2UGameMode::OnRecordShot);
@@ -205,6 +220,12 @@ void AC2UGameMode::StartPlay()
 	Sky = GetWorld()->SpawnActor<AC2USkyActor>();
 	if (Sky)
 	{
+		if (IsRecordingProcess())
+		{
+			const float BlurScale = GetRecordedMotionBlurScale();
+			Sky->SetRecordedMotionBlurScale(BlurScale);
+			UE_LOG(LogC2UGame, Display, TEXT("Clip motion blur at %d fps: %.2fx"), RecordFps, BlurScale);
+		}
 		float Lift = Sky->NightLift;
 		if (GConfig)
 		{
@@ -223,6 +244,26 @@ void AC2UGameMode::StartPlay()
 		Sky->SetStormEnabled(true);
 	}
 
+	if (GConfig)
+	{
+		GConfig->GetBool(ViewerSettings, WaxyWetReflectionsSetting, bWaxyWetReflectionsEnabled, GGameUserSettingsIni);
+	}
+	int32 WaxyWetReflections = 0;
+	if (FParse::Value(FCommandLine::Get(), TEXT("C2UWaxyWetReflections="), WaxyWetReflections))
+	{
+		bWaxyWetReflectionsEnabled = WaxyWetReflections != 0;
+	}
+	if (Sky) { Sky->SetWetReflectionQuality(bWaxyWetReflectionsEnabled); }
+	if (bWaxyWetReflectionsEnabled)
+	{
+		SetRenderSetting(LumenReflections, 1);
+		if (SupportsLiveHWRT()) { SetRenderSetting(LumenHWRT, 1); }
+	}
+	if (UC2UWetnessSubsystem* Wetness = GetWorld()->GetSubsystem<UC2UWetnessSubsystem>())
+	{
+		Wetness->SetWaxyWetReflectionsEnabled(bWaxyWetReflectionsEnabled);
+	}
+
 	FString ScenePath;
 	if (!FParse::Value(FCommandLine::Get(), TEXT("C2UScene="), ScenePath) || ScenePath.IsEmpty())
 	{
@@ -236,7 +277,12 @@ void AC2UGameMode::StartPlay()
 		MapPath = FPaths::ConvertRelativePathToFull(MapPath);
 	}
 	FString Error;
-	OpenReplay(ScenePath, MapPath, false, Error, FParse::Param(FCommandLine::Get(), TEXT("C2UPreview")));
+	if (!OpenReplay(ScenePath, MapPath, IsRecordingProcess(), Error, FParse::Param(FCommandLine::Get(), TEXT("C2UPreview"))) && IsRecordingProcess())
+	{
+		UE_LOG(LogTemp, Error, TEXT("C2U movie: %s"), *Error);
+		RecordState = ERecordState::Off;
+		FPlatformMisc::RequestExitWithStatus(false, 2);
+	}
 	StartupError = MoveTemp(Error);
 }
 
@@ -343,7 +389,7 @@ AC2UMapActor* AC2UGameMode::GetMap() const
 	return Replay ? Replay->GetMap() : PreviewMap.Get();
 }
 
-void AC2UGameMode::RenderClip(double StartTick, double EndTick, int32 ViewedPlayer)
+void AC2UGameMode::RenderClip(double StartTick, double EndTick, int32 ViewedPlayer, const FC2UClipExportSettings& Settings)
 {
 	if (IsClipRenderBusy())
 	{
@@ -355,6 +401,13 @@ void AC2UGameMode::RenderClip(double StartTick, double EndTick, int32 ViewedPlay
 		return;
 	}
 #if PLATFORM_WINDOWS && WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS
+	if (Settings.Resolution.X < 2 || Settings.Resolution.X > 3840 || Settings.Resolution.X % 2 != 0
+		|| Settings.Resolution.Y < 2 || Settings.Resolution.Y > 2160 || Settings.Resolution.Y % 2 != 0
+		|| Settings.Fps < 1 || Settings.Fps > 120 || Settings.BitrateMbps < 0 || Settings.BitrateMbps > 200)
+	{
+		ClipRenderStatus = TEXT("片段导出设置超出支持范围。");
+		return;
+	}
 	if (GIsEditor)
 	{
 		ClipRenderStatus = TEXT("片段导出只能在独立查看器里使用，编辑器里不行。");
@@ -362,9 +415,15 @@ void AC2UGameMode::RenderClip(double StartTick, double EndTick, int32 ViewedPlay
 	}
 	const C2U::FScene* Scene = Replay ? Replay->GetScene() : nullptr;
 	const AC2UMapActor* Map = GetMap();
-	if (!Scene || !IsValid(Map) || !FPaths::FileExists(ActiveScenePath))
+	if (!Scene || !IsValid(Map))
 	{
 		ClipRenderStatus = TEXT("请先打开录像并加载地图，再导出片段。");
+		return;
+	}
+	const FString ReplaySource = FPaths::ConvertRelativePathToFull(Replay->SceneFile.FilePath.IsEmpty() ? ActiveScenePath : Replay->SceneFile.FilePath);
+	if (!FPaths::FileExists(ReplaySource))
+	{
+		ClipRenderStatus = TEXT("当前录像的源文件已移动或删除，无法导出片段。");
 		return;
 	}
 	if (!Replay->GetProxies().IsValidIndex(ViewedPlayer))
@@ -408,7 +467,7 @@ void AC2UGameMode::RenderClip(double StartTick, double EndTick, int32 ViewedPlay
 	}
 
 	ClipOutput = Folder / TEXT("clip.mp4");
-	ClipScenePath = ActiveScenePath;
+	ClipScenePath = ReplaySource;
 	ClipMapPath = MapPath;
 	ClipPowerShell = PowerShell;
 	ClipRestoreTick = Replay->GetPlaybackTick();
@@ -431,11 +490,15 @@ void AC2UGameMode::RenderClip(double StartTick, double EndTick, int32 ViewedPlay
 		TEXT(" -Player %d -StartSeconds %.17g -DurationSeconds %.17g -TimeOfDay %.9g -ViewerPid %u"),
 		*QuoteFile(Script), *QuoteFile(ClipScenePath), *QuoteFile(ClipMapPath), *QuoteFile(Editor), *QuoteFile(ClipOutput),
 		ViewedPlayer + 1, StartSeconds, Duration, Sky ? Sky->TimeOfDay : 12.f, FPlatformProcess::GetCurrentProcessId());
+	ClipArguments += FString::Printf(TEXT(" -Width %d -Height %d -Fps %d -BitrateMbps %d"),
+		Settings.Resolution.X, Settings.Resolution.Y, Settings.Fps, Settings.BitrateMbps);
+	if (Settings.bStylized) { ClipArguments += TEXT(" -Stylized"); }
 	if (Sky && Sky->IsStormEnabled())
 	{
 		ClipArguments += TEXT(" -Storm");
 	}
-	ClipArguments += FString::Printf(TEXT(" -NightLift %.3f"), GetNightLift());
+	ClipArguments += FString::Printf(TEXT(" -NightLift %.3f -WaxyWetReflections %d"),
+		GetNightLift(), bWaxyWetReflectionsEnabled ? 1 : 0);
 	ClipProgress.Reset();
 	NextClipProgressRead = 0.0;
 	ClipPreview = nullptr;
@@ -836,7 +899,12 @@ bool AC2UGameMode::OpenReplay(const FString& ScenePath, const FString& MapPath, 
 		NewReplay->Destroy();
 		return false;
 	}
+	if (bWaxyWetReflectionsEnabled && NewMap)
+	{
+		NewMap->PrepareWetReflectionMaterials();
+	}
 	Replay = NewReplay;
+	for (AC2UPlayerProxy* Proxy : Replay->GetProxies()) { Proxy->SetReplayXRayEnabled(bReplayXRayEnabled); }
 	ActiveScenePath = ScenePath;
 	ActiveMapName = C2U::ToFString(Replay->GetScene()->Meta.MapName);
 	IndexRounds();
@@ -875,6 +943,10 @@ bool AC2UGameMode::OpenSelectedMap(FString& OutError)
 	{
 		NewMap->Destroy();
 		return false;
+	}
+	if (bWaxyWetReflectionsEnabled)
+	{
+		NewMap->PrepareWetReflectionMaterials();
 	}
 	PreviewMap = NewMap;
 	ActiveMapName = PendingMap;
@@ -978,7 +1050,7 @@ bool AC2UGameMode::IsLumenEnabled() const
 void AC2UGameMode::SetLumenEnabled(bool bEnabled)
 {
 	SetRenderSetting(LumenGI, bEnabled ? 1 : 0);
-	SetRenderSetting(LumenReflections, bEnabled ? 1 : 0);
+	SetRenderSetting(LumenReflections, bEnabled || bWaxyWetReflectionsEnabled ? 1 : 0);
 }
 
 bool AC2UGameMode::SupportsLiveHWRT() const
@@ -1001,7 +1073,7 @@ void AC2UGameMode::SetHWRTRequested(bool bEnabled)
 	bHWRTRequested = bEnabled;
 	if (SupportsLiveHWRT())
 	{
-		SetRenderSetting(LumenHWRT, bEnabled ? 1 : 0);
+		SetRenderSetting(LumenHWRT, bEnabled || bWaxyWetReflectionsEnabled ? 1 : 0);
 	}
 	if (GConfig)
 	{
@@ -1071,6 +1143,11 @@ void AC2UGameMode::PublishRecordProgress(int32 FramesDone) const
 	}
 }
 
+float AC2UGameMode::GetRecordedMotionBlurScale() const
+{
+	return IsRecordingProcess() ? 1.f + 2.f * (RecordFps - 30) / 90.f : 1.f;
+}
+
 void AC2UGameMode::TickRecording()
 {
 	if (RecordState == ERecordState::Off)
@@ -1083,24 +1160,56 @@ void AC2UGameMode::TickRecording()
 	case ERecordState::WaitReplay:
 		if (Scene && !Replay->GetProxies().IsEmpty())
 		{
-			const double Remaining = (Scene->Meta.LastTick - Scene->Meta.FirstTick) / Scene->Meta.TickRate - RecordStart;
+			const double TickRate = Scene->Meta.TickRate;
+			const double Remaining = (double(Scene->Meta.LastTick) - Scene->Meta.FirstTick) / TickRate - RecordStart;
 			const double Seconds = RecordSeconds > 0.0 ? FMath::Min(RecordSeconds, Remaining) : Remaining;
-			RecordFrameCount = FMath::CeilToInt32(FMath::Max(0.0, Seconds) * 30.0);
-			if (RecordFrameCount == 0)
+			if (Seconds > 0.0 && bRecordStylized) { RecordSpeedRamp = FC2UClipSpeedRamp::Make(Seconds); }
+			const double Frames = (bRecordStylized && Seconds > 0.0 ? RecordSpeedRamp.OutputDuration() : Seconds) * RecordFps;
+			const double NearestFrame = FMath::RoundToDouble(Frames);
+			// Ignore roundoff at an integral frame boundary while keeping any positive subframe clip.
+			const double FrameCount = NearestFrame >= 1.0 && FMath::IsNearlyEqual(Frames, NearestFrame, 1.e-7)
+				? NearestFrame : FMath::CeilToDouble(Frames);
+			if (!FMath::IsFinite(TickRate) || TickRate <= 0.0 || !FMath::IsFinite(RecordStart) || RecordStart < 0.0
+				|| !FMath::IsFinite(RecordSeconds) || !FMath::IsFinite(FrameCount) || FrameCount < 1.0 || FrameCount > MAX_int32)
 			{
 				UE_LOG(LogTemp, Error, TEXT("C2U movie: the clip range is empty"));
 				FPlatformMisc::RequestExitWithStatus(false, 2);
 				RecordState = ERecordState::Off;
 				return;
 			}
-			Replay->SetPlaybackTick(Scene->Meta.FirstTick + RecordStart * Scene->Meta.TickRate);
-			Replay->SetPlaying(false); // hold the first frame while exposure, rain and imports settle
+			RecordFrameCount = static_cast<int32>(FrameCount);
+			RecordStartTick = Scene->Meta.FirstTick + RecordStart * TickRate;
+			RecordSourceDuration = Seconds;
+			if (bRecordStylized)
+			{
+				const auto Players = Replay->GetProxies();
+				const int32 Slot = RecordPov - 1;
+				const uint64 SteamId = Players.IsValidIndex(Slot) ? uint64(Players[Slot]->SteamId) : 0;
+				for (const C2U::FEvent& Event : Scene->Events)
+				{
+					if (Event.Name != "player_death") { continue; }
+					const auto* Attacker = Event.Find("attacker_steamid");
+					const auto* Victim = Event.Find("user_steamid");
+					const auto ReadId = [](const C2U::FValue* Id) -> uint64
+					{
+						return !Id ? 0 : Id->Kind == C2U::FValue::EKind::Str ? FCStringAnsi::Strtoui64(Id->Str.c_str(), nullptr, 10)
+							: Id->Kind == C2U::FValue::EKind::Int ? uint64(Id->Int) : 0;
+					};
+					const double Offset = (Event.Tick - RecordStartTick) / TickRate;
+					if (SteamId && ReadId(Attacker) == SteamId && ReadId(Victim) != SteamId && Offset >= 0.0 && Offset < Seconds)
+					{
+						RecordKillFlashes.Add(RecordSpeedRamp.ToOutput(Offset));
+					}
+				}
+			}
+			Replay->SetPlaying(false);
+			Replay->SetPlaybackTick(RecordStartTick);
 			RecordWarmupFrames = 0;
 			RecordState = ERecordState::Warmup;
 			const TArray<AC2UPlayerProxy*> Proxies = Replay->GetProxies();
 			const FString Name = Proxies.IsValidIndex(RecordPov - 1) && Proxies[RecordPov - 1] ? Proxies[RecordPov - 1]->PlayerName : FString(TEXT("free camera"));
 			// render-clip.ps1 reads the frame count from this line.
-			UE_LOG(LogTemp, Display, TEXT("C2U movie: player %d %s, %d frames at 30 fps"), RecordPov, *Name, RecordFrameCount);
+			UE_LOG(LogTemp, Display, TEXT("C2U movie: player %d %s, %d frames at %d fps"), RecordPov, *Name, RecordFrameCount, RecordFps);
 			PublishRecordProgress(0);
 		}
 		break;
@@ -1122,8 +1231,19 @@ void AC2UGameMode::TickRecording()
 			|| FAssetCompilingManager::Get().GetNumRemainingAssets() > 0;
 #endif
 		// Two seconds of held frames: auto exposure adapts and the rain and ripples fill in.
-		if (++RecordWarmupFrames >= 60 && !bCompiling)
+		if (++RecordWarmupFrames >= 2 * RecordFps && !bCompiling)
 		{
+			FString AudioError;
+			const double OutputDuration = double(RecordFrameCount) / RecordFps;
+			const TOptional<FC2UClipSpeedRamp> AudioRamp = bRecordStylized ? TOptional<FC2UClipSpeedRamp>(RecordSpeedRamp) : TOptional<FC2UClipSpeedRamp>();
+			if (!Replay->BeginCaptureAudio(FPaths::GetPath(RecordDir) / TEXT("audio.wav"),
+				bRecordStylized ? RecordSourceDuration : OutputDuration, AudioError, AudioRamp, OutputDuration))
+			{
+				UE_LOG(LogC2UGame, Error, TEXT("Could not start clip audio: %s"), *AudioError);
+				RecordState = ERecordState::Off;
+				FPlatformMisc::RequestExitWithStatus(false, 3);
+				break;
+			}
 			Replay->SetPlaying(true);
 			RecordState = ERecordState::Record;
 		}
@@ -1134,18 +1254,60 @@ void AC2UGameMode::TickRecording()
 	}
 	[[fallthrough]];
 	case ERecordState::Record:
-		if (RecordRequested < RecordFrameCount)
+		if (RecordRequested != RecordCaptured)
 		{
-			// Captured at the end of this frame's viewport draw (OnRecordShot), with the HUD.
-			FScreenshotRequest::RequestScreenshot(RecordDir / TEXT("unused.png"), /*bShowUI=*/true, /*bAddFilenameSuffix=*/false);
-			++RecordRequested;
+			UE_LOG(LogTemp, Error, TEXT("C2U movie: no viewport screenshot received for frame %d"), RecordCaptured);
+			RecordWriteFailed->Store(true);
+			Replay->SetPlaying(false);
+			RecordState = ERecordState::Finish;
+			break;
 		}
+		// Anchor each frame to the clip start so the first frame is exact and rounding does not accumulate.
+		{
+			const double OutputTime = double(RecordRequested) / RecordFps;
+			const double SourceTime = bRecordStylized ? RecordSpeedRamp.ToSource(OutputTime) : OutputTime;
+			Replay->AdvanceCaptureTick(RecordStartTick + SourceTime * Scene->Meta.TickRate);
+			if (bRecordStylized)
+			{
+				double Flash = 0.0;
+				for (double Peak : RecordKillFlashes)
+				{
+					const double Delta = OutputTime - Peak;
+					if (Delta > -0.12 && Delta < 0.35)
+					{
+						Flash = FMath::Max(Flash, Delta < 0.0 ? FMath::SmoothStep(-0.12, 0.0, Delta)
+							: 1.0 - FMath::SmoothStep(0.0, 0.35, Delta));
+					}
+				}
+
+				if (Sky) { Sky->SetClipExposureFilter(float(0.9 * Flash)); }
+				if (APlayerController* PC = GetWorld()->GetFirstPlayerController(); PC && PC->PlayerCameraManager)
+				{
+					const float Reveal = float(FMath::SmoothStep(0.0, 0.6, OutputTime));
+					PC->PlayerCameraManager->SetManualCameraFade(1.f - Reveal, FLinearColor::Black, false);
+				}
+			}
+		}
+		// Capture the game viewport at the end of its draw, including the HUD.
+		FScreenshotRequest::RequestScreenshot(RecordDir / TEXT("unused.png"), /*bShowUI=*/true,
+			/*bAddFilenameSuffix=*/false, /*bHdrScreenshot=*/false, FIntRect(), /*bInRestrictToGameViewport=*/true);
+		++RecordRequested;
 		break;
 	case ERecordState::Finish:
 		if (RecordWrites->Load() == 0)
 		{
 			PublishRecordProgress(RecordCaptured);
-			const bool bFailed = RecordWriteFailed->Load();
+			bool bFailed = RecordWriteFailed->Load();
+			if (!bFailed)
+			{
+				// Capture audio events in the final frame interval, after all video frames have been drawn.
+				Replay->SetPlaying(true);
+				Replay->AdvanceCaptureTick(RecordStartTick + (bRecordStylized ? RecordSourceDuration : double(RecordFrameCount) / RecordFps) * Scene->Meta.TickRate);
+				Replay->SetPlaying(false);
+				FString AudioError;
+				bFailed = !Replay->FinishCaptureAudio(AudioError);
+				if (bFailed) { UE_LOG(LogC2UGame, Error, TEXT("Could not finish clip audio: %s"), *AudioError); }
+			}
 			UE_LOG(LogTemp, Display, TEXT("C2U movie: %d frames written%s"), RecordCaptured, bFailed ? TEXT(" with errors") : TEXT(""));
 			RecordState = ERecordState::Off;
 			FPlatformMisc::RequestExitWithStatus(false, bFailed ? 3 : 0);
@@ -1158,14 +1320,24 @@ void AC2UGameMode::TickRecording()
 
 void AC2UGameMode::OnRecordShot(int32 Width, int32 Height, const TArray<FColor>& Pixels)
 {
-	if (RecordState != ERecordState::Record || RecordCaptured >= RecordFrameCount || Pixels.Num() != Width * Height)
+	if (RecordState != ERecordState::Record || RecordCaptured >= RecordRequested)
 	{
+		return;
+	}
+	if (Pixels.Num() != int64(Width) * Height
+		|| (RecordResolution != FIntPoint::ZeroValue && RecordResolution != FIntPoint(Width, Height)))
+	{
+		UE_LOG(LogTemp, Error, TEXT("C2U movie: viewport captured %dx%d (%d pixels), expected %dx%d"),
+			Width, Height, Pixels.Num(), RecordResolution.X, RecordResolution.Y);
+		RecordWriteFailed->Store(true);
+		Replay->SetPlaying(false);
+		RecordState = ERecordState::Finish;
 		return;
 	}
 	const FString File = RecordDir / FString::Printf(TEXT("frame-%06d.jpg"), RecordCaptured);
 	++RecordCaptured;
 	RecordWrites->IncrementExchange();
-	Async(EAsyncExecution::ThreadPool, [Frame = TArray<FColor>(Pixels), Width, Height, File, Writes = RecordWrites, Failed = RecordWriteFailed]() mutable
+	auto WriteFrame = [Frame = TArray<FColor>(Pixels), Width, Height, File, Writes = RecordWrites, Failed = RecordWriteFailed]() mutable
 	{
 		for (FColor& Pixel : Frame)
 		{
@@ -1178,7 +1350,23 @@ void AC2UGameMode::OnRecordShot(int32 Width, int32 Height, const TArray<FColor>&
 			Failed->Store(true);
 		}
 		Writes->DecrementExchange();
-	});
+	};
+	// Bound the number of full-resolution pixel buffers if JPEG encoding or storage gets behind.
+	if (RecordWrites->Load() > 3)
+	{
+		WriteFrame();
+	}
+	else
+	{
+		Async(EAsyncExecution::ThreadPool, MoveTemp(WriteFrame));
+	}
+	if (RecordCaptured == 1 || RecordCaptured % 120 == 0 || RecordCaptured == RecordFrameCount)
+	{
+		const auto Memory = FPlatformMemory::GetStats();
+		UE_LOG(LogTemp, Display, TEXT("C2U recording memory at frame %d: process commit %llu MiB, system commit remaining %llu MiB"),
+			RecordCaptured, static_cast<unsigned long long>(Memory.UsedVirtual / (1024 * 1024)),
+			static_cast<unsigned long long>(Memory.AvailableVirtual / (1024 * 1024)));
+	}
 	if (RecordCaptured == 1 || RecordCaptured % 10 == 0 || RecordCaptured == RecordFrameCount)
 	{
 		PublishRecordProgress(RecordCaptured);
@@ -1205,6 +1393,48 @@ void AC2UGameMode::SetNightLift(float Lift)
 	if (GConfig)
 	{
 		GConfig->SetFloat(ViewerSettings, TEXT("NightLift"), Sky->NightLift, GGameUserSettingsIni);
+		GConfig->Flush(false, GGameUserSettingsIni);
+	}
+}
+
+void AC2UGameMode::SetReplayXRayEnabled(bool bEnabled)
+{
+	if (IsRecordingProcess()) { return; }
+	if (bEnabled && !ReplayXRayPostProcess)
+	{
+		UMaterialInterface* Outline = LoadObject<UMaterialInterface>(nullptr,
+			TEXT("/Game/C2U/Materials/M_C2U_ReplayXRay.M_C2U_ReplayXRay"));
+		if (!Outline) { return; }
+		ReplayXRayPostProcess = NewObject<UPostProcessComponent>(this);
+		ReplayXRayPostProcess->bUnbound = true;
+		ReplayXRayPostProcess->AddOrUpdateBlendable(Outline, 1.0f);
+		ReplayXRayPostProcess->RegisterComponent();
+	}
+	bReplayXRayEnabled = bEnabled;
+	if (ReplayXRayPostProcess) { ReplayXRayPostProcess->bEnabled = bEnabled; }
+	if (Replay)
+	{
+		for (AC2UPlayerProxy* Proxy : Replay->GetProxies()) { Proxy->SetReplayXRayEnabled(bEnabled); }
+	}
+}
+
+void AC2UGameMode::SetWaxyWetReflectionsEnabled(bool bEnabled)
+{
+	bWaxyWetReflectionsEnabled = bEnabled;
+	if (Sky) { Sky->SetWetReflectionQuality(bEnabled); }
+	SetRenderSetting(LumenReflections, bEnabled || GetRenderSetting(LumenGI) != 0 ? 1 : 0);
+	if (SupportsLiveHWRT()) { SetRenderSetting(LumenHWRT, bEnabled || bHWRTRequested ? 1 : 0); }
+	if (AC2UMapActor* Map = GetMap(); bEnabled && Map)
+	{
+		Map->PrepareWetReflectionMaterials();
+	}
+	if (UC2UWetnessSubsystem* Wetness = GetWorld()->GetSubsystem<UC2UWetnessSubsystem>())
+	{
+		Wetness->SetWaxyWetReflectionsEnabled(bEnabled);
+	}
+	if (GConfig)
+	{
+		GConfig->SetBool(ViewerSettings, WaxyWetReflectionsSetting, bEnabled, GGameUserSettingsIni);
 		GConfig->Flush(false, GGameUserSettingsIni);
 	}
 }

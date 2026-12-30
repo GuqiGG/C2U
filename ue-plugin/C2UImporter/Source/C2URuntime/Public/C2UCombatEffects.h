@@ -1,13 +1,19 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "C2UClipSpeedRamp.h"
 #include "GameFramework/Actor.h"
 #include "C2UCombatEffects.generated.h"
 
 class AActor;
+class FC2UOfflineAudioMixer;
+struct FC2UCombatAudioSample;
 class UAudioComponent;
+class UC2UWeaponModel;
 class UMaterialInterface;
 class UPointLightComponent;
+class UNiagaraComponent;
+class UNiagaraSystem;
 class USoundAttenuation;
 class UStaticMesh;
 class UStaticMeshComponent;
@@ -39,13 +45,26 @@ public:
 		const TOptional<FTransform>& ViewMuzzle = {}, bool bWet = false, const TOptional<FTransform>& SilencedMuzzle = {});
 
 	// Call once for a crossed shot during continuous forward playback. EvaluateAt never plays audio.
-	void PlayShotAudio(FVector Muzzle, bool bSilenced, int32 Seed, const FString& WeaponName = FString(), bool bFirstPerson = false);
+	void PlayShotAudio(FVector Muzzle, bool bSilenced, int32 Seed, const FString& WeaponName = FString(),
+		bool bFirstPerson = false, TOptional<double> EventTimeSeconds = {});
 	void StopShotAudio();
-	bool PlayReplayAudio(const FString& Event, FVector Position, int32 Seed, bool bFirstPerson, float Gain);
+	bool PlayReplayAudio(const FString& Event, FVector Position, int32 Seed, bool bFirstPerson, float Gain,
+		TOptional<double> EventTimeSeconds = {});
 	void StopReplayPovAudio();
+
+	// End time is exclusive. Seed the listener at the start, then advance after dispatching all cues through each time.
+	bool BeginOfflineAudioMix(const FString& WavPath, double StartTimeSeconds, double EndTimeSeconds, FString& OutError, TOptional<FC2UClipSpeedRamp> SpeedRamp = {}, double OutputDuration = 0.0);
+	void AdvanceOfflineAudioMix(double ReplayTimeSeconds, const FTransform& Listener);
+	bool FinishOfflineAudioMix(FString& OutError);
+	void AbortOfflineAudioMix();
+	bool IsOfflineAudioMixActive() const;
 
 	// Index the recorded ground fires once for this scene. The index survives seeks.
 	void LoadAreaFires(const C2U::FScene& Scene);
+
+	// A previous time is supplied only during uninterrupted forward playback.
+	void LoadPlantedBombs(const C2U::FScene& Scene);
+	void EvaluatePlantedBomb(double TimeSeconds, TOptional<double> PreviousAudioTime = {});
 
 	// Drops the transient timeline, hides all visuals and stops audio. Pools can be reused.
 	void ClearEffects();
@@ -93,6 +112,18 @@ private:
 		TArray<FFirePatch> Ground;
 	};
 
+	struct FPlantedBomb
+	{
+		double Start;
+		double End;
+		double Detonation;
+		FVector Position;
+		double Yaw;
+		bool bUsePlanterPosition;
+		TArray<double> Pulses;
+		TOptional<FTransform> Placement;
+	};
+
 	struct FSourceFrame
 	{
 		FString Path;
@@ -122,7 +153,6 @@ private:
 		Streak,
 		Mist,
 		BloodMist,
-		WallMark,
 		BloodStain,
 		Count,
 	};
@@ -144,19 +174,43 @@ private:
 		const FLinearColor& Color);
 	void DrawTextureSprite(UTexture2D* Texture, bool bGlow, const FVector& Position, const FQuat& Rotation,
 		const FVector2D& SizeCm, const FLinearColor& Color);
+	void DrawPooledTextureSprite(UTexture2D* Texture, const FVector& Position, const FQuat& Rotation,
+		const FVector2D& SizeCm, const FLinearColor& Color, TArray<TObjectPtr<UStaticMeshComponent>>& Pool,
+		int32& Used, UMaterialInterface* Material, int32 Limit, bool bFirstPerson, FName Tag = NAME_None);
 	void DrawCrossedSprite(ESprite Sprite, const FVector& Position, const FQuat& Rotation, const FVector2D& SizeCm,
 		const FLinearColor& Color);
 	UStaticMeshComponent* AcquireMesh(TArray<TObjectPtr<UStaticMeshComponent>>& Pool, int32& Used,
-		UStaticMesh* Mesh, UMaterialInterface* Material, int32 Limit, bool bFirstPerson = false);
+		UStaticMesh* Mesh, UMaterialInterface* Material, int32 Limit, bool bFirstPerson = false, FName Tag = NAME_None);
 	void DrawFlashLight(const FVector& Position, float Intensity);
 	void HideUnusedComponents(int32 PreviousLitShapes, int32 PreviousGlowSprites, int32 PreviousSurfaceSprites,
-		int32 PreviousPovGlowSprites, int32 PreviousPovVaporSprites, int32 PreviousFlashLights);
+		int32 PreviousImpactDustSprites, int32 PreviousWallMarkSprites, int32 PreviousPovGlowSprites,
+		int32 PreviousPovVaporSprites, int32 PreviousFlashLights);
 
 	TArray<FMuzzleEvent> MuzzleEvents;
 	TArray<FTracerEvent> TracerEvents;
 	TArray<FEffectEvent> ImpactEvents;
 	TArray<FBloodEvent> BloodEvents;
 	TArray<FAreaFire> AreaFires;
+	TArray<FPlantedBomb> PlantedBombs;
+	int32 VisibleBombIndex = INDEX_NONE;
+	void HidePlantedBomb();
+	void PlacePlantedBomb(FPlantedBomb& Bomb);
+	void PlayBombPulse(FPlantedBomb& Bomb, int32 Pulse, const FVector& Position);
+
+	UPROPERTY(Transient)
+	TObjectPtr<UC2UWeaponModel> PlantedBombModel;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UPointLightComponent> PlantedBombLight;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UStaticMeshComponent> PlantedBombIndicator;
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UNiagaraComponent>> NativeFireComponents;
+	UPROPERTY(Transient)
+	TObjectPtr<UNiagaraSystem> NativeFireSystem;
+	TArray<int32> NativeFireIndices;
+	bool bLookedUpNativeFire = false;
 	FSourceFlipbook MolotovFire;
 	FSourceFlipbook IncendiaryFire;
 	FSourceFlipbook GroundFlame;
@@ -164,6 +218,11 @@ private:
 	FSourceFlipbook MolotovFill;
 	FSourceFlipbook IncendiarySparks;
 	FSourceFlipbook FireGas;
+	FSourceFlipbook ConcreteImpactDust;
+	bool bTriedConcreteImpactDust = false;
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UTexture2D>> ConcreteBulletHoles;
+	bool bTriedConcreteBulletHoles = false;
 	FSourceFlipbook BloodMist;
 	FSourceFlipbook BloodTrail;
 	FSourceFlipbook BloodForward;
@@ -174,6 +233,7 @@ private:
 	TOptional<FVector> LastVisualCamera;
 	bool bAreaFireInView = false;
 	bool bBloodSprayInView = false;
+	bool bImpactDustInView = false;
 	bool bTriedAreaFireVisuals = false;
 	TOptional<double> LastEvaluation;
 	TWeakObjectPtr<const AActor> LastViewOwner;
@@ -211,6 +271,12 @@ private:
 	TArray<TObjectPtr<UStaticMeshComponent>> SurfaceSprites;
 
 	UPROPERTY(Transient)
+	TArray<TObjectPtr<UStaticMeshComponent>> ImpactDustSprites;
+
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UStaticMeshComponent>> WallMarkSprites;
+
+	UPROPERTY(Transient)
 	TArray<TObjectPtr<UStaticMeshComponent>> PovGlowSprites;
 
 	UPROPERTY(Transient)
@@ -225,24 +291,19 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<USoundAttenuation> SilencedShotAttenuation;
 
-	struct FShotSample
-	{
-		TArray<uint8> PCM;
-		int32 Rate = 0;
-		int32 Channels = 0;
-	};
-
-	bool PlayOriginalShot(FVector Muzzle, bool bSilenced, int32 Seed, const FString& WeaponName, bool bFirstPerson);
+	bool PlayOriginalShot(FVector Muzzle, bool bSilenced, int32 Seed, const FString& WeaponName, bool bFirstPerson,
+		TOptional<double> EventTimeSeconds);
 	bool PlayAudioLayers(const TArray<TSharedPtr<class FJsonValue>>& Layers, const FString& Directory, FVector Position,
-		bool bSilenced, int32 Seed, bool bFirstPerson, float Gain, bool bReplayCue);
-	FShotSample& LoadShotSample(const FString& Directory, const FString& RelativePath);
+		bool bSilenced, int32 Seed, bool bFirstPerson, float Gain, bool bReplayCue, TOptional<double> EventTimeSeconds);
+	TSharedPtr<const FC2UCombatAudioSample> LoadShotSample(const FString& Directory, const FString& RelativePath);
+	TSharedPtr<FC2UOfflineAudioMixer> OfflineAudioMixer;
 	FString ReplayAudioDirectory;
 	TSharedPtr<class FJsonObject> ReplayAudioManifest;
 	bool bReadReplayAudioManifest = false;
 	TArray<TWeakObjectPtr<UAudioComponent>> ActiveReplayPovAudio;
 	FString ShotAudioDirectory;
 	TSharedPtr<class FJsonObject> ShotAudioManifest;
-	TMap<FString, FShotSample> ShotSamples;
+	TMap<FString, TSharedPtr<const FC2UCombatAudioSample>> ShotSamples;
 	TSet<FString> MissingShotAudio;
 	bool bReadShotAudioManifest = false;
 
@@ -254,6 +315,8 @@ private:
 	int32 UsedLitShapes = 0;
 	int32 UsedGlowSprites = 0;
 	int32 UsedSurfaceSprites = 0;
+	int32 UsedImpactDustSprites = 0;
+	int32 UsedWallMarkSprites = 0;
 	int32 UsedPovGlowSprites = 0;
 	int32 UsedPovVaporSprites = 0;
 	int32 UsedFlashLights = 0;

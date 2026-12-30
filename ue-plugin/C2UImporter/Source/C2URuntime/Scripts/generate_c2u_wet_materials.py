@@ -5,7 +5,8 @@ PythonScriptPlugin enabled, using -run=pythonscript -script=<absolute path>.
 The generator uses the existing C2U POM script, glTFRuntime functions/textures
 and Unreal's ParallaxOcclusionMapping function. It updates the wet masters,
 their two-sided instances and the shared MPC in /Game/C2U/Materials, which the
-project cooks. Regenerate these assets before evaluating the new wet shading.
+project cooks. Set C2U_ONLY=ground to rebuild the ground/wall reflection assets
+without rebuilding the rain, flood and glove assets.
 """
 
 from pathlib import Path
@@ -23,22 +24,8 @@ load = POM["load"]
 get_or_create = POM["get_or_create"]
 save = POM["save"]
 
-WETNESS = "C2UWetness"
+WETNESS = POM["WETNESS"]
 OPAQUE = unreal.BlendMode.BLEND_OPAQUE
-
-
-def weather_collection():
-    collection = get_or_create(
-        "MPC_C2U_Weather", unreal.MaterialParameterCollection, unreal.MaterialParameterCollectionFactoryNew,
-    )
-    # Preserve the parameter GUID on reruns, including any previously saved graphs.
-    parameters = list(collection.get_editor_property("scalar_parameters"))
-    if all(str(parameter.get_editor_property("parameter_name")) != WETNESS for parameter in parameters):
-        parameter = unreal.CollectionScalarParameter()
-        parameter.set_editor_properties({"parameter_name": WETNESS, "default_value": 0.0})
-        collection.set_editor_property("scalar_parameters", [*parameters, parameter])
-        save(collection)
-    return collection
 
 
 def standard_master(name, *, skeletal=False):
@@ -46,6 +33,7 @@ def standard_master(name, *, skeletal=False):
     EDIT.delete_all_material_expressions(material)
     material.set_editor_properties({
         "blend_mode": OPAQUE,
+        "shading_model": unreal.MaterialShadingModel.MSM_DEFAULT_LIT,
         "two_sided": False,
         "use_material_attributes": False,
         "tangent_space_normal": True,
@@ -112,12 +100,15 @@ def add_wet_layer(material, collection, *, ground):
         return graph.math("LinearInterpolate", A=a, B=b, Alpha=weight)
 
     if ground:
+        geometry_normal = graph.node("VertexNormalWS")
+        position = graph.node("WorldPosition")
         # Use geometry normals to mask walls and risers. This mask is independent
         # of the material's normal input, so it can safely flatten that input.
         mask = graph.custom(
             "C2U Ground Wetness", "return saturate(Wetness) * smoothstep(0.68, 0.92, GeomNormal.z);",
             unreal.CustomMaterialOutputType.CMOT_FLOAT1,
-            Wetness=wetness, GeomNormal=graph.node("VertexNormalWS"),
+            Wetness=graph.math("Max", A=wetness, B=graph.node("CollectionParameter", collection=collection,
+                parameter_name=POM["WAXY_WET_REFLECTIONS"])), GeomNormal=geometry_normal,
         )
         # The continuous film spans neighboring slots. World-space pockets around
         # 1–3 m across sharpen the reflections without gating the film itself.
@@ -131,7 +122,7 @@ float uneven = 0.50 + 0.23 * sin(p.x + 0.67 * p.y)
 return smoothstep(0.55, 0.82, uneven);
 """,
             unreal.CustomMaterialOutputType.CMOT_FLOAT1,
-            Film=mask, Position=graph.node("WorldPosition"),
+            Film=mask, Position=position,
         )
         tint = blend(graph.constant(0.62), graph.constant(0.47), puddle)
         target_roughness = blend(graph.constant(0.16), graph.constant(0.05), puddle)
@@ -148,25 +139,39 @@ return smoothstep(0.55, 0.82, uneven);
 
     dry_color = dry(color_prop)
     wet_color = graph.math("Multiply", A=dry_color, B=tint)
-    graph.connect(blend(dry_color, wet_color, mask), color_prop)
+    surface_color = blend(dry_color, wet_color, mask)
 
     dry_roughness = dry(roughness_prop)
     if not ground:
         # Retain variation across leather, knuckles and fabric at full wetness.
         target_roughness = blend(dry_roughness, target_roughness, graph.constant(0.66))
     wet_roughness = graph.math("Min", A=dry_roughness, B=target_roughness)
-    graph.connect(blend(dry_roughness, wet_roughness, mask), roughness_prop)
+    surface_roughness = blend(dry_roughness, wet_roughness, mask)
 
     flat_normal = graph.node("Constant3Vector", constant=unreal.LinearColor(0, 0, 1, 1))
-    graph.connect(blend(dry(normal_prop), flat_normal, normal_weight), normal_prop)
+    dry_normal = dry(normal_prop)
+    surface_normal = blend(dry_normal, flat_normal, normal_weight)
     dry_specular = dry(specular_prop)
     boosted_specular = graph.math("Max", A=dry_specular, B=graph.constant(target_specular))
-    graph.connect(blend(dry_specular, boosted_specular, mask), specular_prop)
+    surface_specular = blend(dry_specular, boosted_specular, mask)
 
-    EDIT.layout_material_expressions(material)
-    errors = list(EDIT.recompile_material(material))
-    if errors:
-        raise RuntimeError(f"Could not compile {material.get_path_name()}: {errors}")
+    if ground:
+        surface_color, surface_roughness, surface_normal, surface_specular, surface_metallic = POM["waxy_wet_reflections"](
+            graph, collection, (surface_color, surface_roughness, surface_normal, surface_specular, dry(PROP.MP_METALLIC)),
+            dry_color=dry_color, dry_roughness=dry_roughness, dry_normal=dry_normal,
+        )
+        graph.connect(surface_metallic, PROP.MP_METALLIC)
+
+    graph.connect(surface_color, color_prop)
+    graph.connect(surface_roughness, roughness_prop)
+    graph.connect(surface_normal, normal_prop)
+    graph.connect(surface_specular, specular_prop)
+
+    save_surface_master(material)
+
+
+def save_surface_master(material):
+    POM["compile_material"](material)
     save(material)
     save(POM["build_two_sided"](material))
 
@@ -291,20 +296,27 @@ return shape * open * nearFade * life * ColorAlpha * ParticleAlpha;
 def main():
     import os
     only = os.environ.get("C2U_ONLY", "")
-    if only:
-        defaults = tuple(load(f'{POM["GLTF_DIRECTORY"]}/{name}') for name in (
-            "T_glTFRuntimeOne", "T_glTFRuntimeOne_sRGB", "T_glTFRuntimeNormal",
-        ))
-        {"rain": rain_streak_master, "flood": flood_water_master}[only](defaults)
-        return
-    collection = weather_collection()
-    texcoords = load(f'{POM["GLTF_DIRECTORY"]}/MF_GetTexCoords')
     defaults = tuple(load(f'{POM["GLTF_DIRECTORY"]}/{name}') for name in (
         "T_glTFRuntimeOne", "T_glTFRuntimeOne_sRGB", "T_glTFRuntimeNormal",
     ))
-    ground_pom = POM["build_master"]("M_C2U_WetGroundPOM", OPAQUE, load(POM["POM_FUNCTION"]), texcoords, defaults)
+    if only and only != "ground":
+        {"rain": rain_streak_master, "flood": flood_water_master}[only](defaults)
+        return
+    collection = POM["weather_collection"]()
+    texcoords = load(f'{POM["GLTF_DIRECTORY"]}/MF_GetTexCoords')
+    pom = load(POM["POM_FUNCTION"])
+    ground_pom = POM["build_master"]("M_C2U_WetGroundPOM", OPAQUE, pom, texcoords, defaults)
     add_wet_layer(ground_pom, collection, ground=True)
     add_wet_layer(standard_master("M_C2U_WetGround"), collection, ground=True)
+
+    waxy = standard_master("M_C2U_WaxyOpaque")
+    POM["connect_waxy_opaque"](waxy, collection)
+    save_surface_master(waxy)
+    opaque = POM["build_master"]("M_C2U_Opaque", OPAQUE, pom, texcoords, defaults, wax_collection=collection)
+    save(opaque)
+    save(POM["build_two_sided"](opaque))
+    if only == "ground":
+        return
     add_wet_layer(add_cloth_sheen(standard_master("M_C2U_WetGlove", skeletal=True)), collection, ground=False)
     flood_water_master(defaults)
     rain_streak_master(defaults)

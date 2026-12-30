@@ -16,9 +16,11 @@ if (-not $InstallLine) { throw 'Could not locate the local CS2 installation' }
 $Game = Join-Path $InstallLine.Substring(5) 'game/csgo'
 $Vpk = Get-Item -LiteralPath (Join-Path $Game 'pak01_dir.vpk')
 $Tool = Get-Item -LiteralPath $Viewer
-$Runtime = Join-Path $Root 'ue-plugin/C2UImporter/Source/C2URuntime/Private/C2UReplayAudio.cpp'
-$Wanted = @([regex]::Matches([IO.File]::ReadAllText($Runtime), 'TEXT\("([A-Za-z][A-Za-z0-9_]*\.[A-Za-z0-9_.]+)"\)') |
-    ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$Runtime = Join-Path $Root 'ue-plugin/C2UImporter/Source/C2URuntime/Private'
+$Wanted = @(& {
+    [regex]::Matches([IO.File]::ReadAllText((Join-Path $Runtime 'C2UReplayAudio.cpp')), 'TEXT\("([A-Za-z][A-Za-z0-9_]*\.[A-Za-z0-9_.]+)"\)')
+    [regex]::Matches([IO.File]::ReadAllText((Join-Path $Runtime 'C2UCombatEffects.cpp')), 'TEXT\("(C4\.[A-Za-z0-9_.]+)"\)')
+} | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
 $Hash = (Get-FileHash -LiteralPath $PSCommandPath).Hash
 $Stamp = "v1-$($Vpk.Length)-$($Vpk.LastWriteTimeUtc.Ticks)-$($Tool.LastWriteTimeUtc.Ticks)-$Hash-$($Wanted -join ',')"
 $Manifest = Join-Path $Output 'manifest.json'

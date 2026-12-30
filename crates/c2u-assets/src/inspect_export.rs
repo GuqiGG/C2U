@@ -103,15 +103,30 @@ pub fn export_weapon_inspects(
         .collect();
     let mut skipped = Vec::new();
     for key in names {
+        let graph_key = viewmodel_graph_key(&key);
+        let expects_fire = key.starts_with("knife")
+            || key == "bayonet"
+            || matches!(
+                graph_key,
+                "c4" | "he_grenade"
+                    | "flashbang_grenade"
+                    | "incendiary_grenade"
+                    | "smoke_grenade"
+                    | "decoy_grenade"
+                    | "molotov"
+            );
         if !force
-            && manifest
-                .weapons
-                .get(&key)
-                .is_some_and(|entry| valid_entry(cache, entry) && (!(key.starts_with("knife") || key == "bayonet") || entry.actions.as_ref().is_some_and(|actions| actions.contains_key("fire"))))
+            && manifest.weapons.get(&key).is_some_and(|entry| {
+                valid_entry(cache, entry)
+                    && (!expects_fire
+                        || entry
+                            .actions
+                            .as_ref()
+                            .is_some_and(|actions| actions.contains_key("fire")))
+            })
         {
             continue;
         }
-        let graph_key = viewmodel_graph_key(&key);
         let graph = find_action_graph(&resources, graph_key, &command, &inspect_dir)?;
         let Some((clip, idle)) = find_clip(&resources, &key, graph_key, &command, &inspect_dir)?
         else {
@@ -354,8 +369,15 @@ fn action_clips(
     let clips: BTreeSet<_> = graph_clips(graph, resources).collect();
     // Use the graph's ordinary action variants. The ironsight fidget is an AnimationPose
     // source in the AUG and SG 553 graphs, which sample its first frame for the aimed pose.
+    let fire_stems = if folder == "animation/anims/viewmodel/equipment/c4" {
+        &["plant"][..]
+    } else if folder.starts_with("animation/anims/viewmodel/grenade/") {
+        &["throw_overhand"][..]
+    } else {
+        &["shoot1", "shoot", "light_miss1", "light_hit1", "light_miss", "light_hit"][..]
+    };
     [
-        ("fire", &["shoot1", "shoot", "light_miss1", "light_hit1", "light_miss", "light_hit"][..]),
+        ("fire", fire_stems),
         ("reload", &["reload"][..]),
         ("reload_empty", &["reload_empty"][..]),
         ("draw", &["draw", "draw1"][..]),

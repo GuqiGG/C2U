@@ -8,7 +8,7 @@
 
 #include "Misc/AutomationTest.h"
 
-#if WITH_DEV_AUTOMATION_TESTS
+#if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS
 
 #include "C2UMapActor.h"
 #include "C2UCombatEffects.h"
@@ -38,6 +38,11 @@
 #include "Engine/Engine.h"
 #include "Engine/SceneCapture2D.h"
 #include "Engine/TextureRenderTarget2D.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/PointLight.h"
+#include "Materials/Material.h"
+#include "Components/PointLightComponent.h"
+#include "TextureResource.h"
 #include "Engine/World.h"
 #include "SceneInterface.h"
 #include "Components/BoxComponent.h"
@@ -120,6 +125,137 @@ namespace
 		}
 		return static_cast<double>(Filled) / (Target->SizeX * Target->SizeY);
 	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FC2UXRayPixelsTest, "C2U.Render.XRayPixels",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FC2UXRayPixelsTest::RunTest(const FString& Parameters)
+{
+	if (!FApp::CanEverRender()) { return false; }
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false, TEXT("C2UXRayWorld"));
+	GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);
+	ON_SCOPE_EXIT { GEngine->DestroyWorldContext(World); World->DestroyWorld(false); FlushRenderingCommands(); };
+	ASceneCapture2D* Camera = World->SpawnActor<ASceneCapture2D>();
+	Camera->SetActorLocation(FVector(-400, 0, 85));
+	auto* Capture = Camera->GetCaptureComponent2D();
+	Capture->bCaptureEveryFrame = Capture->bCaptureOnMovement = false;
+	Capture->CaptureSource = SCS_FinalColorLDR;
+	Capture->ShowFlags.SetEyeAdaptation(false);
+	Capture->TextureTarget = NewObject<UTextureRenderTarget2D>(Camera);
+	Capture->TextureTarget->InitAutoFormat(640, 480);
+	AActor* Wall = World->SpawnActor<AActor>();
+	auto* Surface = NewObject<UStaticMeshComponent>(Wall);
+	Wall->SetRootComponent(Surface);
+	Surface->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
+	Surface->SetWorldLocation(FVector(0, 0, 85));
+	Surface->SetWorldScale3D(FVector(0.2, 6, 5));
+	Surface->RegisterComponent();
+	for (uint8 Team : {uint8(2), uint8(3)})
+	{
+		AC2UPlayerProxy* Player = World->SpawnActor<AC2UPlayerProxy>();
+		C2U::FPlayerSample Sample;
+		Sample.bValid = Sample.bAlive = true;
+		Sample.Team = Team;
+		Sample.Position = {90.f, Team == 2 ? -93.f : 93.f, 0.f};
+		Player->ApplySample(Sample);
+		Player->SetReplayXRayEnabled(true);
+	}
+	auto* Outline = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/C2U/Materials/M_C2U_ReplayXRay.M_C2U_ReplayXRay"));
+	if (!TestNotNull(TEXT("Replay x-ray material"), Outline)) { return false; }
+	const FString Output = ProjectRelative(TEXT("../target/ue-snapshots"));
+	IFileManager::Get().MakeDirectory(*Output, true);
+	TArray<FColor> On, Off;
+	CaptureToPng(Capture, Output / TEXT("replay_xray_off.png"), nullptr, &Off);
+	Capture->PostProcessSettings.AddBlendable(Outline, 1.0f);
+	Capture->PostProcessBlendWeight = 1.f;
+	Capture->bAlwaysPersistRenderingState = true;
+	World->Tick(LEVELTICK_All, 1.f / 30.f);
+	Capture->CaptureScene();
+	FlushRenderingCommands();
+#if WITH_EDITOR
+	if (GShaderCompilingManager) { GShaderCompilingManager->FinishAllCompilation(); }
+#endif
+	CaptureToPng(Capture, Output / TEXT("replay_xray_on.png"), nullptr, &On);
+	int32 Yellow = 0, Blue = 0;
+	for (int32 I = 0; I < FMath::Min(On.Num(), Off.Num()); ++I)
+	{
+		const FColor C = On[I];
+		if (C == Off[I]) { continue; }
+		Yellow += C.R > C.B + 35 && C.G > C.B + 28;
+		Blue += C.B > C.R + 35 && C.G > C.R + 15;
+	}
+	AddInfo(FString::Printf(TEXT("Occluded silhouettes: %d yellow, %d blue pixels"), Yellow, Blue));
+	return TestTrue(TEXT("Both team colors appear through an opaque wall"), Yellow > 40 && Blue > 40);
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FC2UWallImpactTest, "C2U.Render.WallImpact",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FC2UWallImpactTest::RunTest(const FString& Parameters)
+{
+	if (!FApp::CanEverRender()) { AddError(TEXT("Wall-impact regression needs a renderer")); return false; }
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false, TEXT("C2UWallImpactWorld"));
+	GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+		FlushRenderingCommands();
+	};
+	AC2UCombatEffects* Effects = World->SpawnActor<AC2UCombatEffects>();
+	ASceneCapture2D* Camera = World->SpawnActor<ASceneCapture2D>();
+	USceneCaptureComponent2D* Capture = Camera->GetCaptureComponent2D();
+	Capture->bCaptureEveryFrame = false;
+	Capture->bCaptureOnMovement = false;
+	Capture->CaptureSource = SCS_FinalColorLDR;
+	Capture->ShowFlags.SetLighting(false);
+	Capture->ShowFlags.SetEyeAdaptation(false);
+	Capture->ShowFlags.SetTemporalAA(false);
+	UTextureRenderTarget2D* Target = NewObject<UTextureRenderTarget2D>(Camera);
+	Target->InitAutoFormat(640, 480);
+	Capture->TextureTarget = Target;
+	const FVector Position(0, 0, 120);
+	const FVector Normal = FVector::BackwardVector;
+	const FVector Eye(-125, 30, 146);
+	Camera->SetActorLocationAndRotation(Eye, (Position - Eye).Rotation());
+	AActor* Wall = World->SpawnActor<AActor>();
+	UStaticMeshComponent* Surface = NewObject<UStaticMeshComponent>(Wall);
+	Wall->SetRootComponent(Surface);
+	Surface->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
+	Surface->SetWorldLocation(Position + FVector(10, 0, 0));
+	Surface->SetWorldScale3D(FVector(0.2, 4, 4));
+	Surface->RegisterComponent();
+	Effects->AddImpact(1.0, Position, Normal, 7);
+	Effects->EvaluateAt(1.09, Camera);
+	const FString Output = ProjectRelative(TEXT("../target/ue-snapshots"));
+	IFileManager::Get().MakeDirectory(*Output, true);
+	Capture->CaptureScene();
+	FlushRenderingCommands();
+#if WITH_EDITOR
+	if (GShaderCompilingManager) { GShaderCompilingManager->FinishAllCompilation(); }
+#endif
+	TArray<FColor> Both, NoDust, NoImpact;
+	CaptureToPng(Capture, Output / TEXT("wall-impact.png"), nullptr, &Both);
+	int32 DustComponents = 0, MarkComponents = 0;
+	for (UPrimitiveComponent* Component : TInlineComponentArray<UPrimitiveComponent*>(Effects))
+	{
+		if (Component->ComponentHasTag(TEXT("C2U.ImpactDust")))
+		{
+			++DustComponents;
+			Capture->HideComponent(Component);
+		}
+		MarkComponents += Component->ComponentHasTag(TEXT("C2U.WallMark"));
+	}
+	CaptureToPng(Capture, Output / TEXT("wall-mark-only.png"), nullptr, &NoDust);
+	Capture->HideActorComponents(Effects);
+	CaptureToPng(Capture, Output / TEXT("wall-impact-off.png"), nullptr, &NoImpact);
+	const int32 DustPixels = CountColorChanges(Both, NoDust, 15);
+	const int32 MarkPixels = CountColorChanges(NoDust, NoImpact, 15);
+	AddInfo(FString::Printf(TEXT("Wall hit: dust changed %d pixels, mark changed %d pixels"), DustPixels, MarkPixels));
+	TestTrue(TEXT("Original white dust is visible"), DustComponents > 0 && DustPixels > 20);
+	TestTrue(TEXT("Original bullet hole is visible on the wall"), MarkComponents > 0 && MarkPixels > 8);
+	return !HasAnyErrors();
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FC2UMapSnapshotTest, "C2U.Render.MapSnapshots",
@@ -252,7 +388,8 @@ bool FC2USkySnapshotTest::RunTest(const FString& Parameters)
 		return true;
 	}
 	const FString ScenePath = ProjectRelative(TEXT("../target/ue-plugin-tests/scene.c2u"));
-	const FString MapPath = ProjectRelative(TEXT("../target/ue-plugin-tests/maps/de_mirage/de_mirage.gltf"));
+	FString MapPath = FPlatformMisc::GetEnvironmentVariable(TEXT("C2U_TEST_SKY_MAP"));
+	if (MapPath.IsEmpty()) { MapPath = ProjectRelative(TEXT("../target/ue-plugin-tests/maps/de_mirage/de_mirage.gltf")); }
 	if (!FPaths::FileExists(ScenePath) || !FPaths::FileExists(MapPath))
 	{
 		AddWarning(TEXT("Test scene or map missing; run run_tests.ps1 and run_ue_tests.ps1"));
@@ -307,6 +444,9 @@ bool FC2USkySnapshotTest::RunTest(const FString& Parameters)
 	Capture->CaptureSource = ESceneCaptureSource::SCS_FinalToneCurveHDR;
 	Capture->bCaptureEveryFrame = false;
 	Capture->bCaptureOnMovement = false;
+	Capture->bUseRayTracingIfEnabled = true;
+	Capture->PostProcessSettings.bOverride_ReflectionMethod = true;
+	Capture->PostProcessSettings.ReflectionMethod = EReflectionMethod::Lumen;
 	Capture->bAlwaysPersistRenderingState = true; // keep exposure / Lumen / TAA history between captures
 	Capture->FOVAngle = 90.f;
 	Capture->ShowFlags.SetEyeAdaptation(true);
@@ -442,7 +582,7 @@ bool FC2USkySnapshotTest::RunTest(const FString& Parameters)
 				{
 					UMaterialInstanceDynamic* Material = Cast<UMaterialInstanceDynamic>(Surface);
 					if (Material && Material->GetScalarParameterValue(EmissiveStrength, NightEmissive, true)
-						&& FMath::IsNearlyEqual(NightEmissive, 5000.f))
+						&& FMath::IsNearlyEqual(NightEmissive, 100.f))
 					{
 						LampMaterial = Material;
 						break;
@@ -454,7 +594,10 @@ bool FC2USkySnapshotTest::RunTest(const FString& Parameters)
 				}
 			}
 			TestTrue(TEXT("Night fixture has its original power"), NightIntensity > 0.f);
-			TestNotNull(TEXT("Found a map MID with the exported night emissive strength"), LampMaterial);
+			TestNotNull(TEXT("Found a map MID with capped night emissive strength"), LampMaterial);
+			Sky->SetTimeOfDay(19.0f);
+			TestTrue(TEXT("Sunset fixture remains near its authored power"),
+				Light->Intensity <= NightIntensity * 1.1f);
 			Sky->SetTimeOfDay(6.f);
 			const float DawnIntensity = Light->Intensity;
 			Sky->SetTimeOfDay(12.f);
@@ -474,7 +617,67 @@ bool FC2USkySnapshotTest::RunTest(const FString& Parameters)
 			TestEqual(TEXT("Night restores the original fixture power"), Light->Intensity, NightIntensity);
 			if (LampMaterial)
 			{
-				TestEqual(TEXT("Night restores the original emissive strength"), LampMaterial->K2_GetScalarParameterValue(EmissiveStrength), NightEmissive);
+				TestEqual(TEXT("Night restores the capped emissive strength"), LampMaterial->K2_GetScalarParameterValue(EmissiveStrength), NightEmissive);
+			}
+		}
+
+		// Measure the center of a traced map wall at fixed exposure, changing only sky fill.
+		if (USkyLightComponent* SkyLight = Sky->FindComponentByClass<USkyLightComponent>())
+		{
+			const FVector WallEye(-186, 3773, -358);
+			const FVector TowardWall(-1, 0, 0);
+			const FCollisionQueryParams Query(TEXT("C2UNightWall"), /*bTraceComplex=*/true);
+			FHitResult Wall;
+			const bool bHitWall = World->LineTraceSingleByObjectType(Wall, WallEye, WallEye + TowardWall * 440.0,
+				FCollisionObjectQueryParams(ECC_WorldStatic), Query)
+				&& Wall.GetActor() == Map && FMath::Abs(Wall.ImpactNormal.Z) < 0.15;
+			if (TestTrue(TEXT("Found a map building wall for the night exposure comparison"), bHitWall))
+			{
+				Sky->SetTimeOfDay(19.5f);
+				CaptureActor->SetActorLocationAndRotation(WallEye, TowardWall.Rotation());
+				FPostProcessSettings& Exposure = Capture->PostProcessSettings;
+				Exposure.bOverride_AutoExposureMinBrightness = true;
+				Exposure.bOverride_AutoExposureMaxBrightness = true;
+				Exposure.bOverride_AutoExposureBias = true;
+				Exposure.AutoExposureMinBrightness = -2.f;
+				Exposure.AutoExposureMaxBrightness = -2.f;
+				Exposure.AutoExposureBias = 0.f;
+				Exposure.bOverride_DynamicGlobalIlluminationMethod = true;
+				Exposure.DynamicGlobalIlluminationMethod = EDynamicGlobalIlluminationMethod::Lumen;
+				TArray<FColor> NightWall, PreviousFillWall;
+				Render(TEXT("sky_1930_wall.png"), 40, &NightWall);
+				const float PreviousFill = FMath::Lerp(0.20f, 1.f, FMath::SmoothStep(-16.f, 1.f, Sky->GetSunElevation()));
+				TestTrue(TEXT("The night sky light sends less fill to the map"), SkyLight->Intensity < PreviousFill);
+				SkyLight->SetIntensity(PreviousFill);
+				SkyLight->RecaptureSky();
+				Render(TEXT("sky_1930_wall_previous_sky_fill.png"), 60, &PreviousFillWall);
+				Sky->UpdateSky();
+				Exposure.bOverride_AutoExposureMinBrightness = false;
+				Exposure.bOverride_AutoExposureMaxBrightness = false;
+				Exposure.bOverride_AutoExposureBias = false;
+				Exposure.bOverride_DynamicGlobalIlluminationMethod = false;
+				if (TestTrue(TEXT("Captured both fixed-exposure wall frames"),
+					NightWall.Num() == Target->SizeX * Target->SizeY && PreviousFillWall.Num() == NightWall.Num()))
+				{
+					auto CenterLuma = [Target](const TArray<FColor>& Pixels)
+					{
+						int64 Luma = 0;
+						constexpr int32 HalfSize = 24;
+						for (int32 Y = Target->SizeY / 2 - HalfSize; Y < Target->SizeY / 2 + HalfSize; ++Y)
+						{
+							for (int32 X = Target->SizeX / 2 - HalfSize; X < Target->SizeX / 2 + HalfSize; ++X)
+							{
+								const FColor Pixel = Pixels[Y * Target->SizeX + X];
+								Luma += 54 * Pixel.R + 183 * Pixel.G + 19 * Pixel.B;
+							}
+						}
+						return double(Luma) / (256 * FMath::Square(2 * HalfSize));
+					};
+					const double NightLuma = CenterLuma(NightWall);
+					const double PreviousFillLuma = CenterLuma(PreviousFillWall);
+					AddInfo(FString::Printf(TEXT("Wall luminance at fixed night exposure: %.2f (previous sky fill %.2f)"), NightLuma, PreviousFillLuma));
+					TestTrue(TEXT("Lower sky fill reduces wall brightness at the same night exposure"), NightLuma < PreviousFillLuma);
+				}
 			}
 		}
 
@@ -617,6 +820,163 @@ bool FC2USkySnapshotTest::RunTest(const FString& Parameters)
 		TArray<FColor> Dry, Rain, DryUnderStorm;
 		Render(TEXT("weather_dry.png"), 30, &Dry);
 		TestTrue(TEXT("Clear weather starts with dry materials"), HasWetness(0.f));
+		if (UC2UWetnessSubsystem* WetSurface = World->GetSubsystem<UC2UWetnessSubsystem>())
+		{
+			Map->PrepareWetReflectionMaterials();
+			WetSurface->SetWaxyWetReflectionsEnabled(true);
+			Sky->SetWetReflectionQuality(true);
+			TArray<FColor> Waxy;
+			Render(TEXT("weather_waxy_reflections.png"), 40, &Waxy);
+			const int32 Changed = CountColorChanges(Dry, Waxy, 12);
+			AddInfo(FString::Printf(TEXT("Waxy reflections change %d pixels in clear weather"), Changed));
+			TestTrue(TEXT("Waxy reflections change the map surface without rain"), HasWetness(0.f) && Changed >= 300);
+			Capture->ShowFlags.SetLumenReflections(false);
+			Capture->ShowFlags.SetScreenSpaceReflections(false);
+			TArray<FColor> NoReflections;
+			Render(TEXT("weather_waxy_reflections_off.png"), 35, &NoReflections);
+			const int32 ReflectionPixels = CountColorChanges(Waxy, NoReflections, 12);
+			AddInfo(FString::Printf(TEXT("Reflection pass changes %d pixels on waxy surfaces"), ReflectionPixels));
+			Capture->ShowFlags.SetLumenReflections(true);
+			Capture->ShowFlags.SetScreenSpaceReflections(true);
+			TestTrue(TEXT("The reflection render pass contributes visible pixels"), ReflectionPixels >= 300);
+			// Reuse the wall positions verified by NormalSnapshots and ParallaxSnapshots.
+			const TPair<FVector, FVector> WallViews[] = {
+				{FVector(-186, 3773, -358), FVector(-326, 3773, -358)},
+				{FVector(4140, -1545, -360), FVector(4000, -1463, -360)},
+			};
+			bool bFoundWall = false;
+			for (const auto& View : WallViews)
+			{
+				const FVector Forward = (View.Value - View.Key).GetSafeNormal();
+				FHitResult WallHit;
+				if (!World->LineTraceSingleByObjectType(WallHit, View.Key, View.Key + Forward * 440.0, StaticGeometry, GroundQuery)
+					|| WallHit.GetActor() != Map || FMath::Abs(WallHit.ImpactNormal.Z) > 0.15)
+				{
+					continue;
+				}
+				bFoundWall = true;
+				const UPrimitiveComponent* Wall = WallHit.GetComponent();
+				int32 Section = INDEX_NONE;
+				const UMaterialInterface* Surface = Wall->GetMaterialFromCollisionFaceIndex(WallHit.FaceIndex, Section);
+				if (!Surface && Wall->GetNumMaterials() == 1)
+				{
+					Surface = Wall->GetMaterial(0);
+				}
+				const UMaterial* Master = Surface ? Surface->GetMaterial() : nullptr;
+				const FString MasterName = GetNameSafe(Master);
+				AddInfo(FString::Printf(TEXT("The Mirage wall uses %s"), *MasterName));
+				TestTrue(TEXT("The sampled wall uses an opaque wax-capable master"),
+					MasterName == TEXT("M_C2U_Opaque") || MasterName == TEXT("M_C2U_WaxyOpaque")
+					|| MasterName.StartsWith(TEXT("M_C2U_WetGround")));
+
+				CaptureActor->SetActorLocationAndRotation(View.Key, Forward.Rotation());
+				Capture->FOVAngle = 48.f;
+				// Put a lit target behind the camera. It can only be seen through the wall reflection.
+				AActor* ReflectionTarget = World->SpawnActor<AActor>();
+				UStaticMeshComponent* Marker = NewObject<UStaticMeshComponent>(ReflectionTarget);
+				ReflectionTarget->SetRootComponent(Marker);
+				Marker->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
+				Marker->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+				Marker->SetCastShadow(false);
+				const FVector MirrorDirection = Forward.MirrorByVector(WallHit.ImpactNormal);
+				Marker->SetWorldLocation(WallHit.ImpactPoint + MirrorDirection * (WallHit.Distance + 85.0));
+				Marker->SetWorldScale3D(FVector(0.75));
+				Marker->RegisterComponent();
+				APointLight* TargetLight = World->SpawnActor<APointLight>();
+				TargetLight->SetActorLocation(View.Key - Forward * 15.0);
+				CastChecked<UPointLightComponent>(TargetLight->GetLightComponent())->SetIntensity(1800.f);
+				CastChecked<UPointLightComponent>(TargetLight->GetLightComponent())->SetAttenuationRadius(210.f);
+				FPostProcessSettings& Exposure = Capture->PostProcessSettings;
+				Exposure.bOverride_AutoExposureMinBrightness = true;
+				Exposure.bOverride_AutoExposureMaxBrightness = true;
+				Exposure.AutoExposureMinBrightness = 12.f;
+				Exposure.AutoExposureMaxBrightness = 12.f;
+				TArray<FColor> WallOn, WallOff, WallDry;
+				Render(TEXT("wall_reflections.png"), 35, &WallOn);
+				Capture->ShowFlags.SetLumenReflections(false);
+				Capture->ShowFlags.SetScreenSpaceReflections(false);
+				Render(TEXT("wall_reflections_off.png"), 35, &WallOff);
+				WetSurface->SetWaxyWetReflectionsEnabled(false);
+				Render(TEXT("wall_dry.png"), 35, &WallDry);
+				WetSurface->SetWaxyWetReflectionsEnabled(true);
+				Capture->ShowFlags.SetLumenReflections(true);
+				Capture->ShowFlags.SetScreenSpaceReflections(true);
+				TargetLight->Destroy();
+				ReflectionTarget->Destroy();
+				Exposure.bOverride_AutoExposureMinBrightness = false;
+				Exposure.bOverride_AutoExposureMaxBrightness = false;
+				Capture->FOVAngle = 90.f;
+				CaptureActor->SetActorLocationAndRotation(FloorEye, FRotator(-5.0, FloorView.Yaw, 0.0));
+
+				const int32 Width = Target->SizeX;
+				const int32 Height = Target->SizeY;
+				if (TestTrue(TEXT("Captured all three wall frames"), WallOn.Num() == Width * Height
+					&& WallOff.Num() == WallOn.Num() && WallDry.Num() == WallOn.Num()))
+				{
+					int32 ReflectedPixels = 0;
+					int64 WetBrightness = 0;
+					int64 DryBrightness = 0;
+					for (int32 Y = 3 * Height / 8; Y < 5 * Height / 8; ++Y)
+					{
+						for (int32 X = 3 * Width / 8; X < 5 * Width / 8; ++X)
+						{
+							const int32 Pixel = Y * Width + X;
+							const FColor On = WallOn[Pixel];
+							const FColor Off = WallOff[Pixel];
+							const FColor DryPixel = WallDry[Pixel];
+							ReflectedPixels += FMath::Abs(int32(On.R) - Off.R) + FMath::Abs(int32(On.G) - Off.G)
+								+ FMath::Abs(int32(On.B) - Off.B) >= 12;
+							WetBrightness += int32(Off.R) + Off.G + Off.B;
+							DryBrightness += int32(DryPixel.R) + DryPixel.G + DryPixel.B;
+						}
+					}
+					AddInfo(FString::Printf(TEXT("Wall center: %d reflected pixels, wet/dry brightness %.3f"),
+						ReflectedPixels, double(WetBrightness) / FMath::Max<int64>(1, DryBrightness)));
+					TestTrue(TEXT("The waxed wall retains visible diffuse color"), DryBrightness > 0 && WetBrightness * 2 >= DryBrightness);
+							if (FPlatformMisc::GetEnvironmentVariable(TEXT("C2U_TEST_WALL_REFLECTION")) == TEXT("1"))
+					{
+						TestTrue(TEXT("The reflection pass visibly contributes on the wall"), ReflectedPixels >= 100);
+					}
+				}
+				break;
+			}
+			TestTrue(TEXT("Found a vertical surface at a known Mirage wall position"), bFoundWall);
+			if (IsRayTracingEnabled())
+			{
+				const FVector Forward = FRotator(0, FloorView.Yaw, 0).Vector();
+				const FVector Up = FVector::UpVector;
+				const FVector Feet = FloorEye - Up * 170.0;
+				// The camera sees the floor around the reflection point. The character is above the frame.
+				CaptureActor->SetActorLocationAndRotation(FloorEye, FRotator(-46, FloorView.Yaw, 0));
+				Capture->FOVAngle = 61.f;
+				AC2UPlayerProxy* Subject = nullptr;
+				for (AC2UPlayerProxy* Player : Replay->GetProxies())
+				{
+					if (!Player->IsHidden() && !TInlineComponentArray<UPoseableMeshComponent*>(Player).IsEmpty())
+					{
+						Subject = Player;
+						break;
+					}
+				}
+				if (Subject)
+				{
+					const FTransform Previous = Subject->GetActorTransform();
+					Subject->SetActorLocation(Feet + Forward * 235.0);
+					TArray<FColor> WithSubject, WithoutSubject;
+					Render(TEXT("floor_character_reflection.png"), 35, &WithSubject);
+					Subject->SetActorHiddenInGame(true);
+					Render(TEXT("floor_character_reflection_hidden.png"), 35, &WithoutSubject);
+					Subject->SetActorHiddenInGame(false);
+					Subject->SetActorTransform(Previous);
+					AddInfo(FString::Printf(TEXT("Off-camera character contributes %d changed pixels"),
+						CountColorChanges(WithSubject, WithoutSubject, 16)));
+				}
+				Capture->FOVAngle = 90.f;
+				CaptureActor->SetActorLocationAndRotation(FloorEye, FRotator(-5.0, FloorView.Yaw, 0.0));
+			}
+			WetSurface->SetWaxyWetReflectionsEnabled(false);
+			Sky->SetWetReflectionQuality(false);
+		}
 		Sky->SetStormEnabled(true);
 		Render(TEXT("weather_heavy_rain.png"), 40, &Rain);
 		TestTrue(TEXT("Heavy rain switches the world material parameter"), HasWetness(1.f));
@@ -666,6 +1026,22 @@ bool FC2USkySnapshotTest::RunTest(const FString& Parameters)
 		const double NightFill = Render(TEXT("weather_evening_rain.png"), 32);
 		AddInfo(FString::Printf(TEXT("Night rain fill %.3f"), NightFill));
 		TestTrue(TEXT("Night rain is not a black frame"), NightFill > 0.05);
+		const float SavedLift = Sky->NightLift;
+		Sky->SetTimeOfDay(0.f);
+		Sky->SetNightLift(0.f);
+		TArray<FColor> LowLift, HighLift;
+		Render(TEXT("weather_night_lift_0.png"), 60, &LowLift);
+		Sky->SetNightLift(1.f);
+		Render(TEXT("weather_night_lift_100.png"), 60, &HighLift);
+		const auto Mean = [](const TArray<FColor>& Pixels)
+		{
+			double Sum = 0.0;
+			for (const FColor& P : Pixels) { Sum += 0.2126 * P.R + 0.7152 * P.G + 0.0722 * P.B; }
+			return Sum / FMath::Max(1, Pixels.Num());
+		};
+		AddInfo(FString::Printf(TEXT("Night lift mean luma: %.2f to %.2f"), Mean(LowLift), Mean(HighLift)));
+		TestTrue(TEXT("Raising the night slider brightens the same rainy view"), Mean(HighLift) > Mean(LowLift) + 4.0);
+		Sky->SetNightLift(SavedLift);
 		Sky->SetStormEnabled(false);
 		Sky->SetTimeOfDay(13.f);
 
@@ -720,11 +1096,43 @@ bool FC2USkySnapshotTest::RunTest(const FString& Parameters)
 		if (TestTrue(TEXT("The recording has a located ground fire"), Burn != Scene.Events.end()))
 		{
 			const auto& P = Burn->Find("position")->Vec3;
-			const FVector Ground(P.X, P.Y, P.Z);
-			const FVector EyePoint = Ground + FVector(180, 0, 150);
-			CaptureActor->SetActorLocationAndRotation(EyePoint, (Ground + FVector(0, 0, 18) - EyePoint).Rotation());
+			FVector Ground(P.X, P.Y, P.Z);
+			FCollisionQueryParams Query(SCENE_QUERY_STAT(C2UFireSnapshot), true);
+			const FCollisionObjectQueryParams StaticWorld(ECC_WorldStatic);
+			FHitResult Floor;
+			if (World->LineTraceSingleByObjectType(Floor, Ground + FVector(0, 0, 45), Ground - FVector(0, 0, 120), StaticWorld, Query) && Floor.ImpactNormal.Z > 0.5)
+			{
+				Ground = Floor.ImpactPoint;
+			}
+			const FVector Focus = Ground + FVector(0, 0, 50);
+			FVector EyePoint = Ground + FVector(0, 0, 230);
+			bool bClear = false;
+			for (int32 Angle = 0; Angle < 360; Angle += 30)
+			{
+				const FVector Candidate = Ground + FRotator(0, Angle, 0).Vector() * 245.0 + FVector(0, 0, 135);
+				FHitResult Blocker;
+				if (!World->LineTraceSingleByObjectType(Blocker, Focus, Candidate, StaticWorld, Query)
+					&& !World->OverlapAnyTestByObjectType(Candidate, FQuat::Identity, StaticWorld, FCollisionShape::MakeSphere(14.f), Query))
+				{
+					EyePoint = Candidate;
+					bClear = true;
+					break;
+				}
+			}
+			TestTrue(TEXT("Ground fire snapshot has an unobstructed camera"), bClear);
+			CaptureActor->SetActorLocationAndRotation(EyePoint, (Focus - EyePoint).Rotation());
 			Replay->SetPlaybackTick(Burn->Tick + Scene.Meta.TickRate * 1.4);
-			Render(TEXT("weather_replay_inferno.png"), 24);
+			TArray<FColor> FirePixels, NoFirePixels;
+			Render(TEXT("weather_replay_inferno.png"), 56, &FirePixels);
+			for (AC2UCombatEffects* Effects : TActorRange<AC2UCombatEffects>(World))
+			{
+				Capture->HideActorComponents(Effects);
+			}
+			CaptureToPng(Capture, OutDir / TEXT("weather_replay_inferno_off.png"), nullptr, &NoFirePixels);
+			Capture->ClearHiddenComponents();
+			const int32 Changed = CountColorChanges(FirePixels, NoFirePixels, 18);
+			AddInfo(FString::Printf(TEXT("Ground-fire capture changes %d pixels"), Changed));
+			TestTrue(TEXT("Replay ground fire is visible at an unobstructed camera"), Changed > 1200);
 		}
 	}
 	// The sun moves the way the solar model says (east in the morning, west in the evening).
@@ -1069,6 +1477,28 @@ bool FC2UPlayerSnapshotsTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("The recorded glove texture is bound to the POV material"), bGloveTexture);
 		TestTrue(TEXT("Recorded POV capture saved"), bSaved);
 		return true;
+	}
+	if (FPlatformMisc::GetEnvironmentVariable(TEXT("C2U_TEST_KARAMBIT")) == TEXT("1"))
+	{
+		const auto Players = Replay->GetProxies();
+		if (!TestTrue(TEXT("The fixture contains the recorded Karambit POV"), Players.IsValidIndex(0))) { return false; }
+		AC2UPlayerProxy* Player = Players[0];
+		Replay->SetCaptureViewPlayer(Player);
+		Seek(96116);
+		const auto WorldGrip = Player->GetHandTargets(false);
+		const auto ViewGrip = Player->GetHandTargets(true);
+		TestTrue(TEXT("Both Karambit models have the authored right-hand grip"), WorldGrip.Right.IsSet() && ViewGrip.Right.IsSet());
+		TestTrue(TEXT("The Karambit grip includes the original index finger"), WorldGrip.Grip && WorldGrip.Grip->Fingers.Contains(TEXT("finger_index_1_R")));
+		Capture->ViewOwner = Player;
+		Capture->FOVAngle = Player->PovCamera->FieldOfView;
+		Capture->bEnableFirstPersonScale = Player->PovCamera->bEnableFirstPersonScale;
+		Capture->FirstPersonScale = Player->PovCamera->FirstPersonScale;
+		Capture->bEnableFirstPersonFieldOfView = Player->PovCamera->bEnableFirstPersonFieldOfView;
+		Capture->FirstPersonFieldOfView = Player->PovCamera->FirstPersonFieldOfView;
+		Camera->SetActorLocationAndRotation(Player->PovCamera->GetComponentLocation(), Player->PovCamera->GetComponentRotation());
+		bool bSaved = false;
+		CaptureToPng(Capture, OutDir / TEXT("karambit_pov.png"), &bSaved);
+		return TestTrue(TEXT("Karambit POV screenshot saved"), bSaved) && !HasAnyErrors();
 	}
 	if (FPlatformMisc::GetEnvironmentVariable(TEXT("C2U_TEST_POV_BODY")) == TEXT("1"))
 	{

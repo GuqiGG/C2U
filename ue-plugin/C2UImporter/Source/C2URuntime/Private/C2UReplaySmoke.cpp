@@ -63,6 +63,10 @@ FString SourceViewerPath()
 }
 
 constexpr int32 DensityX = 64, DensityY = 64, DensityZ = 40;
+// The volume ray marcher integrates extinction over local voxel distance.
+// A mature cloud should block sight through its dense core and keep a soft edge.
+constexpr float VoxelSmokeExtinction = 0.235f;
+constexpr float LocalFogSmokeExtinction = 7.0f;
 const FName ExtinctionParameter(TEXT("ReplaySmokeExtinction"));
 
 #if WITH_EDITOR
@@ -148,7 +152,7 @@ UMaterial* MakeSmokeVolumeMaterial(UObject* Outer, UVolumeTexture* Texture, cons
 	Density->Coordinates.Connect(0, UVW);
 	auto* Extinction = AddSmokeExpression<UMaterialExpressionScalarParameter>(Material);
 	Extinction->ParameterName = ExtinctionParameter;
-	Extinction->DefaultValue = 0.025f;
+	Extinction->DefaultValue = VoxelSmokeExtinction;
 	auto* Weighted = AddSmokeExpression<UMaterialExpressionMultiply>(Material);
 	Weighted->A.Connect(1, Density); // Red channel: density in [0, 1].
 	Weighted->B.Connect(0, Extinction);
@@ -366,7 +370,7 @@ void UC2UReplaySmoke::DrawVolume(int32& Used, const FVector& Center, const FQuat
 		ULocalFogVolumeComponent* Fog = FallbackVolumes[Used++];
 		Fog->SetWorldLocation(Center + FVector(0.0, 0.0, 170.0 * Expansion));
 		Fog->SetWorldScale3D(FVector(355.0 * Expansion / ULocalFogVolumeComponent::GetBaseVolumeSize()));
-		const float Density = 5.65f * SourceDensity * Fade;
+		const float Density = LocalFogSmokeExtinction * SourceDensity * Fade;
 		if (!FMath::IsNearlyEqual(Fog->RadialFogExtinction, Density, 0.03f))
 		{
 			Fog->SetRadialFogExtinction(Density);
@@ -383,6 +387,8 @@ void UC2UReplaySmoke::DrawVolume(int32& Used, const FVector& Center, const FQuat
 		UHeterogeneousVolumeComponent* Volume = NewObject<UHeterogeneousVolumeComponent>(GetOwner(), NAME_None, RF_Transient);
 		GetOwner()->AddInstanceComponent(Volume);
 		Volume->bPivotAtCentroid = true;
+		// The volume proxy uses CastShadow to enter the native volumetric shadow pass.
+		Volume->SetCastShadow(true);
 		Volume->SetMaterial(0, UMaterialInstanceDynamic::Create(VolumeMaterial, Volume));
 		Volume->SetVolumeResolution(FIntVector(DensityX, DensityY, DensityZ));
 		Volumes.Add(Volume);
@@ -393,7 +399,7 @@ void UC2UReplaySmoke::DrawVolume(int32& Used, const FVector& Center, const FQuat
 	// Match fade to the replay tick, not the render clock; seeking is deterministic.
 	if (UMaterialInstanceDynamic* Instance = Cast<UMaterialInstanceDynamic>(Volume->GetMaterial(0)))
 	{
-		Instance->SetScalarParameterValue(ExtinctionParameter, 0.03f * SourceDensity * Fade);
+		Instance->SetScalarParameterValue(ExtinctionParameter, VoxelSmokeExtinction * SourceDensity * Fade);
 	}
 	if (!Volume->IsRegistered())
 	{

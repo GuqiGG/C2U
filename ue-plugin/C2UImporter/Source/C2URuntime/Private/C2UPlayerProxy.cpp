@@ -1,9 +1,13 @@
 #include "C2UPlayerProxy.h"
 #include "C2UWeaponModel.h"
 #include "C2UAgentModel.h"
+#include "C2UReplayActor.h"
 #include "C2USkyActor.h"
 
 #include "Camera/CameraComponent.h"
+#include "CollisionQueryParams.h"
+#include "CollisionShape.h"
+#include "Components/MeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -192,7 +196,12 @@ AC2UPlayerProxy::AC2UPlayerProxy()
 	PropFrame = CreateDefaultSubobject<USceneComponent>(TEXT("PropFrame"));
 	PropFrame->SetupAttachment(RootComponent);
 	WorldWeapon = CreateDefaultSubobject<UC2UWeaponModel>(TEXT("OriginalWorldWeapon"));
-	WorldWeapon->OnModelReady = [this] { ReseatWeapons(); };
+	WorldWeapon->OnModelReady = [this]
+	{
+		bHasOriginalWorldWeapon = WorldWeapon->HasModel();
+		ReseatWeapons();
+		RequestPovAssetRefresh();
+	};
 	WorldWeapon->SetupAttachment(PropFrame);
 	WorldWeapon->SetFirstPerson(false);
 	Receiver = CreatePiece(TEXT("PropReceiver"), PropFrame, Box, S::Armor, FVector::OneVector, FVector::ZeroVector);
@@ -219,7 +228,13 @@ AC2UPlayerProxy::AC2UPlayerProxy()
 	ViewPropFrame->SetupAttachment(ViewRigFrame);
 	ViewPropFrame->SetRelativeScale3D(FVector(0.76));
 	ViewWeapon = CreateDefaultSubobject<UC2UWeaponModel>(TEXT("OriginalViewWeapon"));
-	ViewWeapon->OnModelReady = [this] { ReseatWeapons(); };
+	ViewWeapon->OnModelReady = [this]
+	{
+		bHasOriginalViewWeapon = ViewWeapon->HasModel();
+		ReseatWeapons();
+		RequestPovAssetRefresh();
+	};
+	ViewWeapon->OnAnimationReady = [this] { RequestPovAssetRefresh(); };
 	ViewWeapon->SetupAttachment(ViewPropFrame);
 	ViewWeapon->SetFirstPerson(true);
 	auto ViewPiece = [this](FName Name, USceneComponent* Parent, UStaticMesh* Shape, S Surface, const FVector& Size)
@@ -288,6 +303,7 @@ void AC2UPlayerProxy::SetTeam(uint8 Team)
 		return;
 	}
 	CurrentTeam = Team;
+	RefreshReplayXRay();
 	const bool bCT = Team == 3;
 	for (UStaticMeshComponent* Piece : StandardFacePieces)
 	{
@@ -355,6 +371,46 @@ void AC2UPlayerProxy::SetTeam(uint8 Team)
 				Material->SetScalarParameterValue(TEXT("WeaveStrength"), Finish.WeaveStrength);
 			}
 		}
+	}
+}
+
+void AC2UPlayerProxy::SetReplayXRayEnabled(bool bEnabled)
+{
+	if (bReplayXRayEnabled != bEnabled)
+	{
+		bReplayXRayEnabled = bEnabled;
+		UpdateReplayXRayStencil();
+	}
+}
+
+void AC2UPlayerProxy::RefreshReplayXRay()
+{
+	if (bReplayXRayEnabled)
+	{
+		UpdateReplayXRayStencil();
+	}
+}
+
+void AC2UPlayerProxy::UpdateReplayXRayStencil()
+{
+	// Stencil IDs match the replay material. Suppress the active POV even when
+	// its legs can be seen in the normal first-person preview.
+	const bool bUseStencil = bReplayXRayEnabled && !bIsLocalViewTarget
+		&& (CurrentTeam == 2 || CurrentTeam == 3);
+	TInlineComponentArray<UMeshComponent*> Meshes(this);
+	for (UMeshComponent* Mesh : Meshes)
+	{
+		// Original agents, original held weapons and procedural fallback meshes
+		// are owned by the proxy. View models, legs and rain overlays are owner-only.
+		if (Mesh->bOnlyOwnerSee)
+		{
+			continue;
+		}
+		if (bUseStencil)
+		{
+			Mesh->SetCustomDepthStencilValue(CurrentTeam);
+		}
+		Mesh->SetRenderCustomDepth(bUseStencil);
 	}
 }
 
@@ -473,14 +529,16 @@ void AC2UPlayerProxy::PoseViewModel(EProp Prop, double Shot, double Reload, doub
 	}
 }
 
-void AC2UPlayerProxy::ApplyAgentView(UC2UAgentModel* Agent, const FString& Path)
+void AC2UPlayerProxy::ApplyAgentView(UC2UAgentModel* Agent, const FString& Path, bool bAsyncImport)
 {
 	if (UC2UAgentModel* Previous = ViewAgent.Get(); Previous && Previous != Agent)
 	{
+		Previous->ClearFirstPerson();
 		Previous->ShowFirstPersonBody(false);
 	}
 	ViewAgent = Agent;
 	ViewAgentPath = Path;
+	bAsyncViewAgentImport = bAsyncImport;
 	bool bOriginal = false;
 	if (Agent)
 	{
@@ -497,16 +555,25 @@ void AC2UPlayerProxy::ApplyAgentView(UC2UAgentModel* Agent, const FString& Path)
 		Agent->SetHandTargets(GetHandTargets(false), GetHandTargets(true));
 		bOriginal = Agent->ApplyFirstPersonPose(Path, Arms, *ViewRigFrame,
 			NativeViewPose ? &NativeViewPose->BonesInCamera : nullptr,
-			NativeViewPose ? &NativeViewPose->FingerRotations : nullptr);
+			NativeViewPose ? &NativeViewPose->FingerRotations : nullptr, bAsyncImport);
+		Agent->SetFirstPersonHidden(bRainViewScoped || bViewModelBlocked);
 	}
 	bHasOriginalViewArms = bOriginal;
 	UpdateFallbackViewArmVisibility();
 }
 
+void AC2UPlayerProxy::RequestPovAssetRefresh()
+{
+	if (AC2UReplayActor* Replay = Cast<AC2UReplayActor>(GetOwner()); IsValid(Replay) && Replay->GetWorld())
+	{
+		Replay->RequestPovRefresh(this);
+	}
+}
+
 void AC2UPlayerProxy::UpdateFallbackViewArmVisibility()
 {
 	// Keep scoped fallback arms hidden while the next view pose is being applied.
-	const bool bHideArms = bRainViewScoped || bHasOriginalViewArms;
+	const bool bHideArms = bRainViewScoped || bViewModelBlocked || bHasOriginalViewArms;
 	for (int32 Side = 0; Side < 2; ++Side)
 	{
 		ViewSleeves[Side]->SetHiddenInGame(bHideArms);
@@ -517,6 +584,11 @@ void AC2UPlayerProxy::UpdateFallbackViewArmVisibility()
 void AC2UPlayerProxy::BecomeViewTarget(APlayerController* PC)
 {
 	Super::BecomeViewTarget(PC);
+	if (PC && PC->IsLocalController())
+	{
+		bIsLocalViewTarget = true;
+		RefreshReplayXRay();
+	}
 	SetActorTickEnabled(true);
 	bRainHasRoofProbe = false;
 }
@@ -524,6 +596,15 @@ void AC2UPlayerProxy::BecomeViewTarget(APlayerController* PC)
 void AC2UPlayerProxy::EndViewTarget(APlayerController* PC)
 {
 	Super::EndViewTarget(PC);
+	if (PC && PC->IsLocalController())
+	{
+		bIsLocalViewTarget = false;
+		RefreshReplayXRay();
+	}
+	if (bAsyncViewAgentImport)
+	{
+		ApplyAgentView(nullptr, FString());
+	}
 	SetActorTickEnabled(false);
 	HideFirstPersonRain();
 	bRainHasRoofProbe = false;
@@ -556,7 +637,7 @@ void AC2UPlayerProxy::UpdateFirstPersonRain()
 	UWorld* World = GetWorld();
 	LastRainUpdateTime = World ? World->GetRealTimeSeconds() : -1.0;
 	const APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
-	if (!World || !ViewRainMaterial || !bRainViewPosed || bRainViewScoped || IsHidden()
+	if (!World || !ViewRainMaterial || !bRainViewPosed || bRainViewScoped || bViewModelBlocked || IsHidden()
 		|| (PC && PC->GetViewTarget() != this))
 	{
 		HideFirstPersonRain();
@@ -706,27 +787,128 @@ void AC2UPlayerProxy::SetFirstPersonBodyVisible(bool bShow)
 	bShowingFallbackBody = bFallback;
 	for (const FC2UPlayerRagdollPart& Part : RagdollParts)
 	{
-		if (Part.Part == EPart::Pelvis || Part.Part >= EPart::ThighLeft)
+		if (Part.Part >= EPart::ThighLeft)
 		{
 			Part.Mesh->SetOwnerNoSee(!bFallback);
 		}
 	}
 }
 
-void AC2UPlayerProxy::SetReplayScope(float FieldOfView, bool bHideViewModel)
+void AC2UPlayerProxy::FitViewModelToWorld()
 {
-	PovCamera->SetFieldOfView(FieldOfView);
-	ViewWeapon->SetHiddenInGame(bHideViewModel, true);
+	UWorld* World = GetWorld();
+	if (!World || CurrentProp == EProp::None)
+	{
+		if (bViewModelBlocked)
+		{
+			bViewModelBlocked = false;
+			UpdateViewModelVisibility();
+		}
+		return;
+	}
+
+	const FTransform EyeToWorld = PovCamera->GetComponentTransform();
+	const FVector Eye = EyeToWorld.GetLocation();
+	const double ProjectionScale = PovCamera->bEnableFirstPersonScale ? PovCamera->FirstPersonScale : 1.0;
+	FBox WeaponBounds(ForceInit);
+	const auto AddBounds = [&](const UMeshComponent& Mesh)
+	{
+		const FTransform ToEye = Mesh.GetComponentTransform().GetRelativeTransform(EyeToWorld);
+		WeaponBounds += Mesh.GetLocalBounds().GetBox().TransformBy(ToEye);
+	};
+	if (bHasOriginalViewWeapon)
+	{
+		for (const USceneComponent* Child : ViewWeapon->GetAttachChildren())
+		{
+			if (const UMeshComponent* Mesh = Cast<UMeshComponent>(Child); Mesh && Mesh->GetVisibleFlag())
+			{
+				AddBounds(*Mesh);
+			}
+		}
+	}
+	if (!WeaponBounds.IsValid)
+	{
+		for (const auto& Piece : ViewPropPieces)
+		{
+			if (Piece.Value->GetVisibleFlag())
+			{
+				AddBounds(*Piece.Value);
+			}
+		}
+	}
+
+	double Fit = 1.0;
+	if (WeaponBounds.IsValid && WeaponBounds.Max.X > UE_SMALL_NUMBER)
+	{
+		const FVector Mid = WeaponBounds.GetCenter();
+		const double Front = WeaponBounds.Max.X;
+		const FVector Probes[] = {
+			FVector(Front, Mid.Y, Mid.Z),
+			FVector(Front, WeaponBounds.Min.Y, WeaponBounds.Min.Z),
+			FVector(Front, WeaponBounds.Min.Y, WeaponBounds.Max.Z),
+			FVector(Front, WeaponBounds.Max.Y, WeaponBounds.Min.Z),
+			FVector(Front, WeaponBounds.Max.Y, WeaponBounds.Max.Z)
+		};
+		const FCollisionObjectQueryParams MapObjects(ECC_WorldStatic);
+		const FCollisionQueryParams Query(SCENE_QUERY_STAT(C2UViewWeaponClearance), true, this);
+		const FCollisionShape Clearance = FCollisionShape::MakeSphere(2.0f);
+		for (const FVector& Probe : Probes)
+		{
+			FHitResult Hit;
+			// UE renders first-person primitives at this compressed depth. Sweep the
+			// rendered envelope against the same complex map geometry as replay traces.
+			const FVector End = EyeToWorld.TransformPosition(Probe * ProjectionScale);
+			if (World->SweepSingleByObjectType(Hit, Eye, End, FQuat::Identity, MapObjects, Clearance, Query))
+			{
+				Fit = FMath::Min(Fit, static_cast<double>(Hit.Time));
+			}
+		}
+	}
+
+	// Compress about the recorded eye, preserving the screen-space pose and every
+	// hand-to-weapon transform. Hide the rig if compression would clip the gripping hand.
+	static const FName RightHand(TEXT("hand_R"));
+	const FTransform* AnimatedHand = NativeViewPose ? NativeViewPose->BonesInCamera.Find(RightHand) : nullptr;
+	const FVector WristInRig = AnimatedHand ? AnimatedHand->GetLocation() : ViewWrists[1];
+	const FVector GripInEye = ViewRigFrame->GetRelativeTransform().TransformPosition(WristInRig);
+	const double NearClearance = GNearClippingPlane + 2.0;
+	const double GripDepth = GripInEye.X * ProjectionScale;
+	const double VisibleDepth = GripDepth > NearClearance ? GripDepth : WeaponBounds.Max.X * ProjectionScale;
+	const bool bBlocked = Fit < 1.0 && Fit * VisibleDepth <= NearClearance;
+	if (Fit < 1.0 && !bBlocked)
+	{
+		FTransform Local = ViewRigFrame->GetRelativeTransform();
+		Local.ScaleTranslation(Fit);
+		Local.SetScale3D(Local.GetScale3D() * Fit);
+		ViewRigFrame->SetRelativeTransform(Local);
+	}
+	if (bViewModelBlocked != bBlocked)
+	{
+		bViewModelBlocked = bBlocked;
+		UpdateViewModelVisibility();
+	}
+}
+
+void AC2UPlayerProxy::UpdateViewModelVisibility()
+{
+	const bool bHide = bRainViewScoped || bViewModelBlocked;
+	ViewWeapon->SetHiddenInGame(bHide, true);
 	for (const auto& Piece : ViewPropPieces)
 	{
-		Piece.Value->SetHiddenInGame(bHideViewModel || bHasOriginalViewWeapon);
+		Piece.Value->SetHiddenInGame(bHide || bHasOriginalViewWeapon);
 	}
-	bRainViewScoped = bHideViewModel;
 	UpdateFallbackViewArmVisibility();
 	if (UC2UAgentModel* Agent = ViewAgent.Get())
 	{
-		Agent->SetFirstPersonHidden(bHideViewModel);
+		Agent->SetFirstPersonHidden(bHide);
 	}
+}
+
+void AC2UPlayerProxy::SetReplayScope(float FieldOfView, bool bHideViewModel)
+{
+	PovCamera->SetFieldOfView(FieldOfView);
+	bRainViewScoped = bHideViewModel;
+	UpdateViewModelVisibility();
 	UpdateFirstPersonRain();
 	SetFirstPersonBodyVisible(bWantsFirstPersonBody && !bHideViewModel);
 }
@@ -740,25 +922,26 @@ void AC2UPlayerProxy::PreviewInspect(double Seconds)
 {
 	ApplyViewAnimation(Seconds, -1.0, -1.0, -1.0, 0.0, 0.0, FVector::ZeroVector, FVector::ZeroVector, 0.0, false, false);
 	const FString Path = ViewAgentPath;
-	ApplyAgentView(ViewAgent.Get(), Path);
+	ApplyAgentView(ViewAgent.Get(), Path, bAsyncViewAgentImport);
 	UpdateFirstPersonRain();
 }
 
 void AC2UPlayerProxy::ApplyViewAnimation(double InspectAge, double ShotAge, double ReloadAge,
 	double DrawAge, double ViewTravel, double TimeSeconds, const FVector& LocalVelocity,
 	const FVector& LocalAcceleration, double Duck, bool bAirborne, bool bScoped, bool bReloadEmpty,
-	TArrayView<const double> PreviousInspects, const FVector2D& LookRate)
+	TArrayView<const double> PreviousInspects, const FVector2D& LookRate, double ViewBobPhase, double ViewLean)
 {
 	const double Air = ViewAirBlend < 0.0 ? static_cast<double>(bAirborne) : ViewAirBlend;
 	const double Scope = ViewScopeBlend < 0.0 ? static_cast<double>(bScoped) : ViewScopeBlend;
 	// The viewmodel shoot clip animates the weapon. A short separate impulse supplies
 	// the view kick, which is not carried by the exported viewmodel skeleton.
-	const double Recoil = CurrentProp != EProp::Blade && ShotAge >= 0.0 && ShotAge < 0.22
+	const double Recoil = CurrentProp != EProp::Blade && CurrentProp != EProp::Utility && ShotAge >= 0.0 && ShotAge < 0.22
 		? FMath::Exp(-ShotAge * 24.0) * (1.0 - Smooth(ShotAge / 0.22)) : 0.0;
 	const double Kick = CurrentProp == EProp::Heavy ? 1.6 : CurrentProp == EProp::Sidearm ? 1.0 : 1.2;
 	FRotator View = RecordedPovRotation;
 	View.Pitch += Kick * Recoil;
-	View.Roll -= 0.17 * Recoil;
+	// UE positive roll tilts the camera toward its right side.
+	View.Roll += ViewLean * 1.15 * (1.0 - Scope) - 0.17 * Recoil;
 	PovCamera->SetRelativeRotation(View);
 	EC2UFirstPersonAction Action = EC2UFirstPersonAction::Idle;
 	double Time = TimeSeconds;
@@ -801,15 +984,15 @@ void AC2UPlayerProxy::ApplyViewAnimation(double InspectAge, double ShotAge, doub
 		ViewWalkBlend, FMath::Clamp(Duck, 0.0, 1.0), Air, Scope, ViewLanding, ViewTravel);
 	// CS:GO-style weapon bob: a gentle figure eight in step with the feet. One sideways sway
 	// per stride, a small dip on every step. Faded by speed, shift-walk, crouch, air and scope.
-	const double BobPhase = ViewGaitCycles * UE_TWO_PI;
+	const double BobPhase = (ViewBobPhase >= 0.0 ? ViewBobPhase : ViewGaitCycles) * UE_TWO_PI;
 	// Same smoothed movement amount as the rig's retraction (ViewTravel), not the raw speed.
 	const double Moving = ViewTravel >= 0.0 ? ViewTravel : Smooth((LocalVelocity.Size2D() - 15.0) / 220.0);
 	const double BobWeight = Moving * (1.0 - Air)
-		* FMath::Lerp(1.0, 0.6, ViewWalkBlend) * FMath::Lerp(1.0, 0.7, FMath::Clamp(Duck, 0.0, 1.0)) * FMath::Lerp(1.0, 0.08, Scope);
+		* FMath::Lerp(1.0, 0.37, FMath::Max(ViewWalkBlend, Smooth(-LocalVelocity.X / 220.0))) * FMath::Lerp(1.0, 0.7, FMath::Clamp(Duck, 0.0, 1.0)) * FMath::Lerp(1.0, 0.08, Scope);
 	const double Sway = FMath::Sin(BobPhase);
 	const double Dip = FMath::Sin(2.0 * BobPhase);
-	const FTransform Bob(FRotator(0.25 * Dip, 0.0, 0.45 * Sway) * BobWeight,
-		FVector(0.0, 0.75 * Sway, 0.4 * Dip) * BobWeight);
+	const FTransform Bob(FRotator(0.11 * Dip, 0.0, 0.20 * Sway) * BobWeight,
+		FVector(0.0, 0.32 * Sway, 0.18 * Dip) * BobWeight);
 	ViewRigFrame->SetRelativeTransform(DrawOffset * Bob * Motion);
 	if (!NativeViewPose)
 	{
@@ -907,12 +1090,14 @@ void AC2UPlayerProxy::ApplyViewAnimation(double InspectAge, double ShotAge, doub
 		}
 		if (ViewWeapon->ApplyFirstPersonAnimation(*NativeViewPose, ViewRigFrame->GetComponentTransform()))
 		{
+			FitViewModelToWorld();
 			return;
 		}
 	}
 	NativeViewPose.Reset();
 	ViewWeapon->ResetFirstPersonAnimation();
 	ApplyInspect(InspectAge);
+	FitViewModelToWorld();
 }
 
 void AC2UPlayerProxy::ApplyInspect(double Seconds)
@@ -987,8 +1172,9 @@ void AC2UPlayerProxy::ReseatWeapons()
 	for (const auto& Piece : ViewPropPieces)
 	{
 		Piece.Key->SetHiddenInGame(bHasOriginalWorldWeapon);
-		Piece.Value->SetHiddenInGame(bHasOriginalViewWeapon);
+		Piece.Value->SetHiddenInGame(bRainViewScoped || bViewModelBlocked || bHasOriginalViewWeapon);
 	}
+	RefreshReplayXRay();
 }
 
 UC2UAgentModel::FHandTargets AC2UPlayerProxy::GetHandTargets(bool bFirstPerson)
@@ -1056,7 +1242,8 @@ FTransform AC2UPlayerProxy::GetMuzzleTransform(bool bSilenced) const
 
 TOptional<FTransform> AC2UPlayerProxy::GetVisualMuzzle(bool bFirstPerson, bool bSilenced) const
 {
-	if (IsHidden() || CurrentProp == EProp::None || CurrentProp == EProp::Blade || CurrentProp == EProp::Utility)
+	if (IsHidden() || (bFirstPerson && bViewModelBlocked)
+		|| CurrentProp == EProp::None || CurrentProp == EProp::Blade || CurrentProp == EProp::Utility)
 	{
 		return {};
 	}
@@ -1090,6 +1277,10 @@ double AC2UPlayerProxy::GaitCyclesPerCm(double SpeedCmPerSecond, double DuckAmou
 void AC2UPlayerProxy::ApplySample(const C2U::FPlayerSample& Sample)
 {
 	PoseReplay(Sample, 0.0, 0.0, -1.0);
+	if (bRainViewPosed)
+	{
+		FitViewModelToWorld();
+	}
 	SetFirstPersonBodyVisible(bWantsFirstPersonBody && !Sample.bScoped);
 }
 

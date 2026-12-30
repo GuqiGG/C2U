@@ -23,7 +23,7 @@ public class C2URuntime : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[] { "RenderCore", "RHI", "ImageCore" });
 
 		// Viewer keys (EKeys) and the viewer's control panel.
-		PrivateDependencyModuleNames.AddRange(new string[] { "InputCore", "Slate", "SlateCore" });
+		PrivateDependencyModuleNames.AddRange(new string[] { "InputCore", "Slate", "SlateCore", "DearImGui" });
 
 		// Native file picker is available in packaged Windows builds.
 		if (Target.Platform.IsInGroup(UnrealPlatformGroup.Windows))

@@ -15,6 +15,8 @@
 #include "C2UCombatEffects.h"
 #include "EngineUtils.h"
 #include "C2UPlayerProxy.h"
+#include "C2UWeaponModel.h"
+#include "Components/PoseableMeshComponent.h"
 #include "C2UReplayActor.h"
 #include "C2USceneFile.h"
 #include "Camera/CameraComponent.h"
@@ -570,7 +572,9 @@ bool FC2UPlayerPresentationTest::RunTest(const FString& Parameters)
 	Replay->SetPlaybackTick(DeathTick - 2.0);
 	const int32 Before = CountBodies();
 	Replay->SetPlaying(true);
+	const double KillStart = FPlatformTime::Seconds();
 	Replay->Tick(3.0f / Replay->GetScene()->Meta.TickRate);
+	AddInfo(FString::Printf(TEXT("Recorded first death update: %.2f ms"), (FPlatformTime::Seconds() - KillStart) * 1000.0));
 	TestTrue(TEXT("Crossing the death event spawns a corpse"), CountBodies() > Before);
 	Replay->SetPlaying(false);
 	const int32 After = CountBodies();
@@ -588,8 +592,234 @@ bool FC2UPlayerPresentationTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Seeking rebuilds instead of duplicating the corpse"), CountBodies(), After);
 	Replay->SetPlaybackTick(DeathTick - 2.0);
 	TestEqual(TEXT("Seeking before death clears the corpse"), CountBodies(), Before);
+	Replay->SetScrubbing(true);
+	Replay->SetPlaybackTick(DeathTick + 1.0);
+	Replay->SetPlaybackTick(DeathTick - 2.0);
+	Replay->SetPlaybackTick(DeathTick + 1.0);
+	Replay->SetPlaying(true);
+	Replay->Tick(0.25f);
+	TestEqual(TEXT("Dragging pauses playback at the selected tick"), Replay->GetPlaybackTick(), DeathTick + 1.0);
+	TestEqual(TEXT("Dragging across a death does not repeatedly spawn corpses"), CountBodies(), 0);
+	Replay->SetScrubbing(false);
+	TestEqual(TEXT("Releasing the playhead restores the selected tick's corpses"), CountBodies(), After);
+	const auto MeasureSeeks = [&](bool bPreview)
+	{
+		Replay->SetScrubbing(bPreview);
+		double MaxMilliseconds = 0.0;
+		for (int32 I = 1; I <= 24; ++I)
+		{
+			const auto& Meta = Replay->GetScene()->Meta;
+			const double Tick = FMath::Lerp(double(Meta.FirstTick), double(Meta.LastTick), double(I) / 25.0);
+			const double Start = FPlatformTime::Seconds();
+			Replay->SetPlaybackTick(Tick);
+			MaxMilliseconds = FMath::Max(MaxMilliseconds, (FPlatformTime::Seconds() - Start) * 1000.0);
+		}
+		Replay->SetScrubbing(false);
+		return MaxMilliseconds;
+	};
+	const double FullSeekMax = MeasureSeeks(false);
+	const double PreviewSeekMax = MeasureSeeks(true);
+	AddInfo(FString::Printf(TEXT("24 replay seeks, slowest update: full %.2f ms, drag preview %.2f ms"), FullSeekMax, PreviewSeekMax));
 	TestTrue(TEXT("The replay owns a combat effects timeline"), bool(TActorIterator<AC2UCombatEffects>(TestWorld.World)));
 	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FC2URecordedThrowTest, "C2U.Runtime.RecordedThrow",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FC2URecordedThrowTest::RunTest(const FString& Parameters)
+{
+	FScopedTestWorld TestWorld;
+	AC2UReplayActor* Replay = TestWorld.World->SpawnActor<AC2UReplayActor>();
+	FString Error;
+	if (!Replay->LoadScene(TestScenePath(), Error)) { AddError(Error); return false; }
+	const auto& Scene = *Replay->GetScene();
+	if (Scene.Meta.LastTick != 179645) { return true; }
+	constexpr int32 Release = 3936;
+	const auto Event = std::find_if(Scene.Events.begin(), Scene.Events.end(), [](const C2U::FEvent& Entry)
+	{
+		return Entry.Tick == Release && Entry.Name == "weapon_fire" && Entry.Find("weapon") && Entry.Find("weapon")->Str == "weapon_flashbang";
+	});
+	if (!TestTrue(TEXT("Mirage fixture contains the recorded flashbang throw"), Event != Scene.Events.end())) { return false; }
+	const auto* Id = Event->Find("user_steamid");
+	const uint64 SteamId = Id && Id->Kind == C2U::FValue::EKind::Str ? FCStringAnsi::Strtoui64(Id->Str.c_str(), nullptr, 10) : Id ? Id->Int : 0;
+	const auto Proxies = Replay->GetProxies();
+	const auto* Player = Proxies.FindByPredicate([SteamId](const AC2UPlayerProxy* Proxy) { return uint64(Proxy->SteamId) == SteamId; });
+	if (!TestTrue(TEXT("The thrower maps to a replay player"), Player != nullptr)) { return false; }
+	Replay->SetCaptureViewPlayer(*Player);
+	Replay->SetPlaybackTick(Release + 3);
+	bool bHasOriginalThrow = false;
+	for (UC2UWeaponModel* Model : TInlineComponentArray<UC2UWeaponModel*>(*Player))
+	{
+		bHasOriginalThrow |= Model->GetFirstPersonDuration(EC2UFirstPersonAction::Fire) > 0.5;
+	}
+	TestTrue(TEXT("The first-person flashbang has its original throw clip"), bHasOriginalThrow);
+	const auto Hand = [Replay, Player](double Tick) -> TOptional<FTransform>
+	{
+		Replay->SetPlaybackTick(Tick);
+		for (const UPoseableMeshComponent* Mesh : TInlineComponentArray<UPoseableMeshComponent*>(*Player))
+		{
+			if (!Mesh->bOnlyOwnerSee && Mesh->IsVisible() && Mesh->GetBoneIndex(TEXT("hand_R")) != INDEX_NONE)
+			{
+				return Mesh->GetBoneTransform(TEXT("hand_R"), RTS_Component);
+			}
+		}
+		return {};
+	};
+	const auto Before = Hand(Release - 18);
+	const auto After = Hand(Release + 15);
+	const auto Repeated = Hand(Release - 18);
+	TestTrue(TEXT("The original worldmodel hand changes between preparation and follow-through"),
+		Before && After && !Before->Equals(*After, 0.05));
+	TestTrue(TEXT("Seeking back restores the same throwing pose"), Before && Repeated && Before->Equals(*Repeated, 0.01));
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FC2UImportedCtModelTest, "C2U.Runtime.ImportedCtModel",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FC2UImportedCtModelTest::RunTest(const FString& Parameters)
+{
+	FScopedTestWorld TestWorld;
+	AC2UReplayActor* Replay = TestWorld.World->SpawnActor<AC2UReplayActor>();
+	FString Error;
+	if (!Replay->LoadScene(TestScenePath(), Error)) { AddError(Error); return false; }
+	const auto& Scene = *Replay->GetScene();
+	Replay->SetPlaybackTick(Scene.Meta.FirstTick + 30.0 * Scene.Meta.TickRate);
+	const auto Players = Replay->GetProxies();
+	int32 Active = 0, Original = 0;
+	for (int32 I = 0; I < Players.Num(); ++I)
+	{
+		const auto Sample = C2U::SamplePlayer(Scene.Players[I], Replay->GetPlaybackTick());
+		if (!Sample.bAlive || Sample.Team != 3) { continue; }
+		++Active;
+		const TInlineComponentArray<UPoseableMeshComponent*> Meshes(Players[I]);
+		Original += Meshes.ContainsByPredicate([](const UPoseableMeshComponent* Mesh)
+		{
+			return !Mesh->bOnlyOwnerSee && Mesh->IsVisible() && Mesh->GetBoneIndex(TEXT("head_0")) != INDEX_NONE;
+		});
+	}
+	AddInfo(FString::Printf(TEXT("%d of %d living CTs use imported character models"), Original, Active));
+	return TestTrue(TEXT("Active CTs have real models even with an older demo manifest"), Active > 0 && Original == Active);
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FC2UNearWallViewModelTest, "C2U.Runtime.NearWallViewModel",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FC2UNearWallViewModelTest::RunTest(const FString& Parameters)
+{
+	FScopedTestWorld TestWorld;
+	AC2UPlayerProxy* Player = TestWorld.World->SpawnActor<AC2UPlayerProxy>();
+	C2U::FPlayerSample Sample;
+	Sample.bValid = Sample.bAlive = true;
+	Sample.Weapon = 1;
+	const auto Pose = [&] { Player->PoseReplay(Sample, 0.0, 0.0, -1.0, FVector::ZeroVector, -1.0, TEXT("AK-47"));
+		Player->ApplyViewAnimation(-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, FVector::ZeroVector, FVector::ZeroVector, 0.0, false, false); };
+	Pose();
+	const TInlineComponentArray<USceneComponent*> Components(Player);
+	const auto* RigSlot = Components.FindByPredicate([](const USceneComponent* Component) { return Component->GetFName() == TEXT("ViewRigFrame"); });
+	if (!TestTrue(TEXT("The player has a first-person rig"), RigSlot != nullptr)) { return false; }
+	const FVector Eye = Player->PovCamera->GetComponentLocation();
+	const FRotator EyeRotation = Player->PovCamera->GetComponentRotation();
+	const auto Before = (*RigSlot)->GetRelativeTransform();
+	AActor* Wall = TestWorld.World->SpawnActor<AActor>();
+	UBoxComponent* Box = NewObject<UBoxComponent>(Wall);
+	Wall->SetRootComponent(Box);
+	Box->InitBoxExtent(FVector(3, 200, 200));
+	Box->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+	Box->SetCollisionObjectType(ECC_WorldStatic);
+	Box->SetCollisionResponseToAllChannels(ECR_Block);
+	Box->SetWorldLocation(Eye + FVector(32, 0, 0));
+	Box->RegisterComponent();
+	Pose();
+	bool bFallbackWeaponVisible = false;
+	for (const UStaticMeshComponent* Mesh : TInlineComponentArray<UStaticMeshComponent*>(Player))
+	{
+		bFallbackWeaponVisible |= Mesh->bOnlyOwnerSee && Mesh->GetVisibleFlag() && !Mesh->bHiddenInGame
+			&& Mesh->GetAttachParent() && Mesh->GetAttachParent()->GetFName() == TEXT("ViewPropFrame");
+	}
+	TestTrue(TEXT("A nearby wall retracts or hides the first-person weapon at the near plane"),
+		(*RigSlot)->GetRelativeScale3D().X < Before.GetScale3D().X || !bFallbackWeaponVisible);
+	TestTrue(TEXT("Wall clearance keeps recorded camera pose"), Player->PovCamera->GetComponentLocation().Equals(Eye)
+		&& Player->PovCamera->GetComponentRotation().Equals(EyeRotation));
+	Box->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	Pose();
+	TestTrue(TEXT("The rig returns to its original placement in clear space"), (*RigSlot)->GetRelativeTransform().Equals(Before));
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FC2URecordedPlantTest, "C2U.Runtime.RecordedPlant",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FC2URecordedPlantTest::RunTest(const FString& Parameters)
+{
+	FScopedTestWorld TestWorld;
+	AC2UReplayActor* Replay = TestWorld.World->SpawnActor<AC2UReplayActor>();
+	FString Error;
+	if (!Replay->LoadScene(TestScenePath(), Error)) { AddError(Error); return false; }
+	const auto& Scene = *Replay->GetScene();
+	if (Scene.Meta.LastTick != 179645) { return true; }
+	const auto Event = std::find_if(Scene.Events.begin(), Scene.Events.end(), [](const C2U::FEvent& Entry) { return Entry.Name == "bomb_planted"; });
+	if (!TestTrue(TEXT("The recording has a planted C4 event"), Event != Scene.Events.end())) { return false; }
+	const auto* Id = Event->Find("user_steamid");
+	const uint64 SteamId = Id && Id->Kind == C2U::FValue::EKind::Str ? FCStringAnsi::Strtoui64(Id->Str.c_str(), nullptr, 10) : Id ? Id->Int : 0;
+	const auto Proxies = Replay->GetProxies();
+	const auto* Planter = Proxies.FindByPredicate([SteamId](const AC2UPlayerProxy* Player) { return uint64(Player->SteamId) == SteamId; });
+	if (!TestTrue(TEXT("The planter resolves to a player"), Planter != nullptr)) { return false; }
+	Replay->SetCaptureViewPlayer(*Planter);
+	const double Rate = Scene.Meta.TickRate;
+	Replay->SetPlaybackTick(Event->Tick - 1.5 * Rate);
+	bool bHasPlantClip = false;
+	for (UC2UWeaponModel* Model : TInlineComponentArray<UC2UWeaponModel*>(*Planter))
+	{
+		bHasPlantClip |= Model->GetFirstPersonDuration(EC2UFirstPersonAction::Fire) > 3.0;
+	}
+	TestTrue(TEXT("The C4 has its original plant clip during the recorded plant"), bHasPlantClip);
+	Replay->SetPlaybackTick(Event->Tick + 2.0 * Rate);
+	const auto PlantedModelVisible = [&]
+	{
+		for (AC2UCombatEffects* Effects : TActorRange<AC2UCombatEffects>(TestWorld.World))
+		{
+			for (UC2UWeaponModel* Model : TInlineComponentArray<UC2UWeaponModel*>(Effects))
+			{
+				if (Model->HasModel() && Model->IsVisible() && !Model->bHiddenInGame) { return true; }
+			}
+		}
+		return false;
+	};
+	TestTrue(TEXT("A planted C4 model appears at playback time"), PlantedModelVisible());
+	Replay->SetPlaybackTick(Event->Tick - 1.0);
+	TestFalse(TEXT("Seeking before the plant hides the ground C4"), PlantedModelVisible());
+	return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FC2UReplayXRayTest, "C2U.Runtime.ReplayXRay",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FC2UReplayXRayTest::RunTest(const FString& Parameters)
+{
+	FScopedTestWorld TestWorld;
+	AC2UPlayerProxy* Proxy = TestWorld.World->SpawnActor<AC2UPlayerProxy>();
+	Proxy->SetReplayXRayEnabled(true);
+	for (uint8 Team : {uint8(2), uint8(3)})
+	{
+		C2U::FPlayerSample Sample;
+		Sample.bValid = Sample.bAlive = true;
+		Sample.Team = Team;
+		Proxy->ApplySample(Sample);
+		int32 Tagged = 0;
+		for (const UStaticMeshComponent* Mesh : TInlineComponentArray<UStaticMeshComponent*>(Proxy))
+		{
+			if (Mesh->bRenderCustomDepth && Mesh->CustomDepthStencilValue == Team && !Mesh->bOnlyOwnerSee) { ++Tagged; }
+		}
+		TestTrue(TEXT("Third-person replay meshes use the current team's stencil"), Tagged > 0);
+	}
+	Proxy->SetReplayXRayEnabled(false);
+	for (const UStaticMeshComponent* Mesh : TInlineComponentArray<UStaticMeshComponent*>(Proxy))
+	{
+		if (Mesh->bRenderCustomDepth) { AddError(TEXT("Outline stencil remains enabled after turning x-ray off")); break; }
+	}
+	return !HasAnyErrors();
 }
 
 #endif // WITH_DEV_AUTOMATION_TESTS

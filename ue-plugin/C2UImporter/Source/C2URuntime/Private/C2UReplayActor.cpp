@@ -22,12 +22,15 @@
 #include "GameFramework/Pawn.h"
 #include "C2URagdoll.h"
 #include "C2UPlayerProxy.h"
+#include "C2UPlayerController.h"
 #include "C2USceneFile.h"
 #include "C2USkyActor.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerController.h"
 #include "Misc/Paths.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
 #include <algorithm>
@@ -64,6 +67,12 @@ uint64 EventPlayer(const C2U::FEvent& Event, const char* Key)
 	return Value->Kind == C2U::FValue::EKind::Str ? FCStringAnsi::Strtoui64(Value->Str.c_str(), nullptr, 10) : 0;
 }
 
+bool IsThrowable(const FString& Key)
+{
+	return Key == TEXT("hegrenade") || Key == TEXT("smokegrenade") || Key == TEXT("flashbang")
+		|| Key == TEXT("incgrenade") || Key == TEXT("molotov") || Key == TEXT("decoy");
+}
+
 bool IsFirearm(FString Weapon)
 {
 	Weapon.RemoveFromStart(TEXT("weapon_"));
@@ -72,6 +81,44 @@ bool IsFirearm(FString Weapon)
 		&& Weapon != TEXT("incgrenade") && Weapon != TEXT("c4") && Weapon != TEXT("taser");
 }
 
+}
+
+FTransform AC2UReplayActor::CaptureAudioListener() const
+{
+	if (const APlayerController* PC = GetWorld()->GetFirstPlayerController())
+	{
+		if (const auto* Player = Cast<AC2UPlayerProxy>(PC->GetViewTarget()))
+		{
+			return Player->PovCamera->GetComponentTransform();
+		}
+		FVector Eye;
+		FRotator View;
+		PC->GetPlayerViewPoint(Eye, View);
+		return FTransform(View, Eye);
+	}
+	return CaptureViewPlayer.IsValid() ? CaptureViewPlayer->PovCamera->GetComponentTransform() : FTransform::Identity;
+}
+
+bool AC2UReplayActor::BeginCaptureAudio(const FString& Path, double Duration, FString& Error, TOptional<FC2UClipSpeedRamp> SpeedRamp, double OutputDuration)
+{
+	if (!IsValid(CombatEffects))
+	{
+		Error = TEXT("Replay audio effects are unavailable");
+		return false;
+	}
+	const double Start = ReplaySeconds(CurrentTick);
+	bCaptureAudioFirstFrame = CombatEffects->BeginOfflineAudioMix(Path, Start, Start + Duration, Error, SpeedRamp, OutputDuration);
+	if (bCaptureAudioFirstFrame)
+	{
+		NextShot = Algo::LowerBoundBy(Shots, CurrentTick, &FShot::Tick);
+		CombatEffects->AdvanceOfflineAudioMix(Start, CaptureAudioListener());
+	}
+	return bCaptureAudioFirstFrame;
+}
+
+bool AC2UReplayActor::FinishCaptureAudio(FString& Error)
+{
+	return IsValid(CombatEffects) && CombatEffects->FinishOfflineAudioMix(Error);
 }
 
 void AC2UReplayActor::SampleCombatView()
@@ -153,6 +200,7 @@ bool AC2UReplayActor::LoadSceneDeferred(const FString& Path, FString& OutError, 
 	}
 
 	DestroyProxies();
+	bScrubbing = false;
 	C2U::ResetReplaySmoke(*this);
 	Scene = NewScene;
 
@@ -200,7 +248,7 @@ bool AC2UReplayActor::LoadSceneDeferred(const FString& Path, FString& OutError, 
 	AgentsById.Reset();
 	AgentsByPath.Reset();
 	AgentsByGlove.Reset();
-	LoadAgentManifest(Path + TEXT(".agents.json"));
+	LoadAgentManifest(Path + TEXT(".agents.json"), C2U::ToFString(Scene->Meta.MapName).ToLower());
 	if (CaptureSlot != INDEX_NONE)
 	{
 		if (!Proxies.IsValidIndex(CaptureSlot))
@@ -259,6 +307,7 @@ AC2UMapActor* AC2UReplayActor::LoadMapForScene(bool bBuildCollision, FString& Ou
 		return nullptr;
 	}
 	Map->InitializeBreakableTimeline(*Scene);
+	if (IsValid(CombatEffects)) { CombatEffects->LoadPlantedBombs(*Scene); }
 	SetPlaybackTick(CurrentTick); // Rebuild the visible event window against map collision.
 	return Map;
 }
@@ -271,7 +320,18 @@ void AC2UReplayActor::SetCaptureViewPlayer(AC2UPlayerProxy* Player)
 
 void AC2UReplayActor::SetPlaybackTick(double Tick)
 {
-	AdvancePresentation(Tick, true);
+	if (!bScrubbing)
+	{
+		AdvancePresentation(Tick, true);
+		return;
+	}
+	if (!Scene || !FMath::IsFinite(Tick)) { return; }
+	TRACE_CPUPROFILER_EVENT_SCOPE(C2U_ScrubPreview);
+	CurrentTick = FMath::Clamp(Tick, double(Scene->Meta.FirstTick), double(Scene->Meta.LastTick));
+	for (int32 Index = 0; Index < Proxies.Num(); ++Index)
+	{
+		PosePlayer(Index, CurrentTick, false, false);
+	}
 }
 
 void AC2UReplayActor::StewardMemory()
@@ -316,18 +376,23 @@ void AC2UReplayActor::SetScrubbing(bool bInScrubbing)
 		return;
 	}
 	bScrubbing = bInScrubbing;
-	if (!bScrubbing && Scene)
+	if (!Scene) { return; }
+	if (bScrubbing)
 	{
-		// Load what the final tick shows, then drop the models the drag passed over.
+		SetPlaying(false);
+		ClearPresentation();
+	}
+	else
+	{
+		// Restore full presentation once, at the released playhead.
 		AdvancePresentation(CurrentTick, true);
-		CleanupPasses = 2;
-		NextMemoryCheck = 0.0;
 	}
 }
 
 void AC2UReplayActor::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (bScrubbing) { return; }
 	StewardMemory();
 	if (!Scene)
 	{
@@ -335,6 +400,14 @@ void AC2UReplayActor::Tick(float DeltaSeconds)
 	}
 	if (!bPlaying)
 	{
+		const AC2UPlayerProxy* Ready = PendingPovRefresh.Get();
+		PendingPovRefresh.Reset();
+		if (Ready)
+		{
+			const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+			const int32 Index = PC && PC->GetViewTarget() == Ready ? GetSpectatorPlayerIndex(Ready) : INDEX_NONE;
+			if (CanSpectate(Index)) { PosePlayer(Index, CurrentTick); }
+		}
 		// View target and weather can change while the replay clock is stopped.
 		if (IsValid(CombatEffects))
 		{
@@ -342,6 +415,8 @@ void AC2UReplayActor::Tick(float DeltaSeconds)
 		}
 		return;
 	}
+	PendingPovRefresh.Reset();
+	if (AC2UGameMode::IsRecordingProcess()) { return; } // GameMode advances one exact sample per captured frame.
 	const double TargetTick = CurrentTick + static_cast<double>(DeltaSeconds) * Scene->Meta.TickRate * PlaybackRate;
 	AdvancePresentation(TargetTick, TargetTick < CurrentTick);
 	if (CurrentTick >= Scene->Meta.LastTick)
@@ -420,14 +495,23 @@ bool AC2UReplayActor::ViewPlayer(int32 Index)
 	if (APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr)
 	{
 		PC->SetViewTarget(Proxies[Index]);
-		PosePlayer(Index, CurrentTick); // Prepare the POV immediately, including while paused.
-		if (IsValid(CombatEffects))
+		PosePlayer(Index, CurrentTick, false, !bScrubbing);
+		if (!bScrubbing && IsValid(CombatEffects))
 		{
 			SampleCombatView();
 		}
 		return true;
 	}
 	return false;
+}
+
+void AC2UReplayActor::RequestPovRefresh(const AC2UPlayerProxy* Player)
+{
+	if (!bPlaying && !bScrubbing && Player && Player->GetOwner() == this)
+	{
+		const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+		if (PC && PC->GetViewTarget() == Player) { PendingPovRefresh = Player; }
+	}
 }
 
 bool AC2UReplayActor::CycleSpectator(int32 Direction)
@@ -537,6 +621,7 @@ void AC2UReplayActor::DestroyProxies()
 	}
 	Proxies.Reset();
 	CaptureViewPlayer.Reset();
+	PendingPovRefresh.Reset();
 	ReplayAudio.Reset();
 	Players.Empty();
 	WeaponNames.Empty();
@@ -609,6 +694,9 @@ void AC2UReplayActor::IndexPresentation()
 					const double Duck = 0.5 * (Track.DuckAmount[I] + Track.DuckAmount[I - 1]);
 					const double Cycles = Distance * AC2UPlayerProxy::GaitCyclesPerCm(Speed, Duck);
 					Motion[I].GaitCycles += Cycles;
+					const FVector LocalMove = FRotator(0.0, Track.Yaw[I], 0.0).UnrotateVector(Delta);
+					const bool bSlowBob = Track.Walking[I] || LocalMove.X < -0.25 * Distance;
+					Motion[I].ViewBobPhase += Cycles * (bSlowBob ? 0.38 : 1.0);
 				}
 				if (Track.Airborne[I] && !Track.Airborne[I - 1])
 				{
@@ -626,7 +714,11 @@ void AC2UReplayActor::IndexPresentation()
 				const double Speed = ToVector(Track.Velocity[I]).Size2D();
 				const double TargetTravel = Track.Airborne[I] ? 0.0 : FMath::SmoothStep(0.0, 1.0, FMath::Clamp((Speed - 12.0) / 300.0, 0.0, 1.0));
 				const double PreviousTravel = Step.ViewTravel;
-				const double TimeConstant = TargetTravel > PreviousTravel ? 0.16 : 0.10;
+				const FVector LocalVelocity = FRotator(0.0, Yaw, 0.0).UnrotateVector(ToVector(Track.Velocity[I]));
+				const bool bSlow = Track.Walking[I] || LocalVelocity.X < -0.25 * Speed;
+				const double Lean = Track.Airborne[I] ? 0.0 : FMath::Clamp(LocalVelocity.Y / 330.0, -1.0, 1.0);
+				Step.ViewLean = static_cast<float>(FMath::Lerp(double(Step.ViewLean), Lean, 1.0 - FMath::Exp(-Gap / (Scene->Meta.TickRate * 0.12))));
+				const double TimeConstant = bSlow ? 0.29 : (TargetTravel > PreviousTravel ? 0.16 : 0.10);
 				const double Alpha = 1.0 - FMath::Exp(-Gap / (Scene->Meta.TickRate * TimeConstant));
 				Step.ViewTravel = static_cast<float>(FMath::Lerp(PreviousTravel, TargetTravel, Alpha));
 				if (Track.Airborne[I] || Speed > 45.0)
@@ -665,6 +757,7 @@ void AC2UReplayActor::IndexPresentation()
 	ShotsByPlayer.SetNum(Proxies.Num());
 	int32 RoundStart = Scene->Meta.FirstTick;
 	RoundStarts.Add(RoundStart);
+	TMap<int32, int32> PlantStarts;
 	for (const C2U::FEvent& Event : Scene->Events)
 	{
 		const int32 Player = PlayerIndex(Event, "user_steamid");
@@ -672,6 +765,24 @@ void AC2UReplayActor::IndexPresentation()
 		{
 			RoundStart = Event.Tick;
 			RoundStarts.AddUnique(RoundStart);
+			PlantStarts.Reset();
+		}
+		else if (Players.IsValidIndex(Player) && Event.Name == "bomb_beginplant")
+		{
+			PlantStarts.Add(Player, Event.Tick);
+		}
+		else if (Players.IsValidIndex(Player) && (Event.Name == "bomb_planted" || Event.Name == "bomb_abortplant"))
+		{
+			int32 Start = INDEX_NONE;
+			if (!PlantStarts.RemoveAndCopyValue(Player, Start) && Event.Name == "bomb_planted")
+			{
+				// Older converted demos lack beginplant. Clamp the normal duration to equip time.
+				Start = FMath::Max(RoundStart, Event.Tick - FMath::RoundToInt32(3.125 * Scene->Meta.TickRate));
+				const auto& Changes = Players[Player].WeaponChanges;
+				const int32 LastEquip = Algo::LowerBound(Changes, Event.Tick) - 1;
+				if (Changes.IsValidIndex(LastEquip)) { Start = FMath::Max(Start, Changes[LastEquip]); }
+			}
+			if (Start != INDEX_NONE && Start < Event.Tick) { Players[Player].Plants.Emplace(Start, Event.Tick); }
 		}
 		else if (Event.Name == "weapon_fire" && Players.IsValidIndex(Player) && IsFirearm(EventString(Event, "weapon")))
 		{
@@ -692,6 +803,10 @@ void AC2UReplayActor::IndexPresentation()
 			if (Key.StartsWith(TEXT("knife")) || Key == TEXT("bayonet"))
 			{
 				Players[Player].KnifeSwings.Add(Event.Tick);
+			}
+			else if (IsThrowable(Key))
+			{
+				Players[Player].UtilityThrows.Add({Event.Tick, FName(*Key)});
 			}
 		}
 		else if (Event.Name == "weapon_reload" && Players.IsValidIndex(Player))
@@ -799,9 +914,9 @@ void AC2UReplayActor::IndexPresentation()
 	}
 }
 
-void AC2UReplayActor::LoadAgentManifest(const FString& Path)
+void AC2UReplayActor::LoadAgentManifest(const FString& Path, const FString& MapName)
 {
-	const auto Merge = [this](const FString& ManifestPath)
+	const auto Merge = [this, &MapName](const FString& ManifestPath, bool bSharedIndex)
 	{
 		FString Text;
 		if (!FFileHelper::LoadFileToString(Text, *ManifestPath))
@@ -814,10 +929,10 @@ void AC2UReplayActor::LoadAgentManifest(const FString& Path)
 			UE_LOG(LogC2UReplay, Warning, TEXT("Could not parse agent manifest %s"), *ManifestPath);
 			return;
 		}
-		const auto ReadEntries = [&](const TCHAR* Key, auto Store)
+		const auto ReadEntries = [&](const FJsonObject& Parent, const TCHAR* Key, auto Store)
 		{
 			const TSharedPtr<FJsonObject>* Entries = nullptr;
-			if (!Manifest->TryGetObjectField(Key, Entries))
+			if (!Parent.TryGetObjectField(Key, Entries) || !Entries->IsValid())
 			{
 				return;
 			}
@@ -834,20 +949,33 @@ void AC2UReplayActor::LoadAgentManifest(const FString& Path)
 				}
 			}
 		};
-		ReadEntries(TEXT("by_id"), [this](const FString& Key, FString Gltf)
+		ReadEntries(*Manifest, TEXT("by_id"), [this, bSharedIndex](const FString& Key, FString Gltf)
 		{
 			uint32 Id = 0;
-			if (LexTryParseString(Id, *Key) && Id != 0 && Id != 65535)
+			if (LexTryParseString(Id, *Key) && Id != 0 && Id != 65535
+				&& (!bSharedIndex || (Id != 5036 && Id != 5037)))
 			{
 				AgentsById.Add(Id, MoveTemp(Gltf));
 			}
 		});
-		ReadEntries(TEXT("by_path"), [this](FString Key, FString Gltf)
+		const TSharedPtr<FJsonObject>* MapDefaults = nullptr;
+		if (bSharedIndex && Manifest->TryGetObjectField(TEXT("map_defaults"), MapDefaults) && MapDefaults->IsValid())
+		{
+			ReadEntries(**MapDefaults, *MapName, [this](const FString& Key, FString Gltf)
+			{
+				uint32 Id = 0;
+				if (LexTryParseString(Id, *Key) && (Id == 5036 || Id == 5037))
+				{
+					AgentsById.Add(Id, MoveTemp(Gltf));
+				}
+			});
+		}
+		ReadEntries(*Manifest, TEXT("by_path"), [this](FString Key, FString Gltf)
 		{
 			FPaths::NormalizeFilename(Key);
 			AgentsByPath.Add(Key.ToLower(), MoveTemp(Gltf));
 		});
-		ReadEntries(TEXT("by_glove"), [this](FString Key, FString Gltf)
+		ReadEntries(*Manifest, TEXT("by_glove"), [this](FString Key, FString Gltf)
 		{
 			FPaths::NormalizeFilename(Key);
 			AgentsByGlove.Add(Key.ToLower(), MoveTemp(Gltf));
@@ -856,9 +984,15 @@ void AC2UReplayActor::LoadAgentManifest(const FString& Path)
 	const FString Local = FPlatformMisc::GetEnvironmentVariable(TEXT("LOCALAPPDATA"));
 	if (!Local.IsEmpty())
 	{
-		Merge(FPaths::Combine(Local, TEXT("C2U/agents/index.json")));
+		Merge(FPaths::Combine(Local, TEXT("C2U/agents/index.json")), true);
 	}
-	Merge(Path);
+	Merge(Path, false);
+	if (!Local.IsEmpty())
+	{
+		FString Phoenix = FPaths::Combine(Local, TEXT("C2U/agents/tm_phoenix/tm_phoenix/tm_phoenix.gltf"));
+		FPaths::NormalizeFilename(Phoenix);
+		if (FPaths::FileExists(Phoenix)) { AgentsById.Add(5036, MoveTemp(Phoenix)); }
+	}
 }
 
 void AC2UReplayActor::ClearAgent(int32 Index)
@@ -873,7 +1007,7 @@ void AC2UReplayActor::ClearAgent(int32 Index)
 }
 
 void AC2UReplayActor::ApplyAgent(int32 Index, const C2U::FPlayerSample& Sample, double GaitCycles, double Tick,
-	double DrawAge, double ReloadAge, bool bReloadInterrupted, FName DrawWeaponSet, const FMotionSample& Motion, bool bPoseFirstPerson)
+	double DrawAge, double ReloadAge, bool bReloadInterrupted, FName DrawWeaponSet, const FMotionSample& Motion, bool bPoseFirstPerson, double ThrowAge, FName ThrowWeaponSet)
 {
 	FPlayerPresentation& Player = Players[Index];
 	if (!Sample.bAlive)
@@ -894,6 +1028,10 @@ void AC2UReplayActor::ApplyAgent(int32 Index, const C2U::FPlayerSample& Sample, 
 	if (!Path && Sample.AgentDefIndex)
 	{
 		Path = AgentsById.Find(*Sample.AgentDefIndex);
+	}
+	if (!Path && (Sample.Team == 2 || Sample.Team == 3))
+	{
+		Path = AgentsById.Find(Sample.Team == 2 ? 5036 : 5037);
 	}
 	if (!Path)
 	{
@@ -957,10 +1095,16 @@ void AC2UReplayActor::ApplyAgent(int32 Index, const C2U::FPlayerSample& Sample, 
 	Locomotion.ReloadAge = ReloadAge;
 	Locomotion.bReloading = Sample.Reloading.value_or(false) && !bReloadInterrupted;
 	Locomotion.DrawWeaponSet = DrawWeaponSet;
+	Locomotion.ThrowAge = ThrowAge;
+	Locomotion.ThrowWeaponSet = ThrowWeaponSet;
 	Player.bUsingAgent = Agent->ApplyPose(*Path, Proxy->GetRagdollParts(), &Locomotion);
+	Proxy->RefreshReplayXRay();
 	if (bPoseFirstPerson)
 	{
-		Proxy->ApplyAgentView(Agent, Player.bUsingAgent ? *Path : FString());
+		static const bool bSyncAgentView = FParse::Param(FCommandLine::Get(), TEXT("C2USyncAgentView"));
+		const bool bAsyncView = !bSyncAgentView && GetWorld()->GetFirstPlayerController<AC2UPlayerController>()
+			&& !AC2UGameMode::IsRecordingProcess();
+		Proxy->ApplyAgentView(Agent, Player.bUsingAgent ? *Path : FString(), bAsyncView);
 	}
 }
 
@@ -999,11 +1143,15 @@ void AC2UReplayActor::PosePlayer(int32 Index, double Tick, bool bBeforeDeath, bo
 	}
 	double GaitCycles = Visual.Motion[I].GaitCycles;
 	double ViewTravel = Visual.Motion[I].ViewTravel;
+	double ViewBobPhase = Visual.Motion[I].ViewBobPhase;
+	double ViewLean = Visual.Motion[I].ViewLean;
 	if (I + 1 < Track.Num() && Visual.Motion[I + 1].GaitCycles >= GaitCycles)
 	{
 		const double Alpha = FMath::Clamp((Tick - Track.Ticks[I]) / (Track.Ticks[I + 1] - Track.Ticks[I]), 0.0, 1.0);
 		GaitCycles = FMath::Lerp(GaitCycles, Visual.Motion[I + 1].GaitCycles, Alpha);
 		ViewTravel = FMath::Lerp(ViewTravel, static_cast<double>(Visual.Motion[I + 1].ViewTravel), Alpha);
+		ViewBobPhase = FMath::Lerp(ViewBobPhase, Visual.Motion[I + 1].ViewBobPhase, Alpha);
+		ViewLean = FMath::Lerp(ViewLean, double(Visual.Motion[I + 1].ViewLean), Alpha);
 	}
 	const auto Age = [&](const TArray<int32>& Events)
 	{
@@ -1017,7 +1165,36 @@ void AC2UReplayActor::PosePlayer(int32 Index, double Tick, bool bBeforeDeath, bo
 	};
 	const double ShotAge = AfterDraw(Age(Visual.Shots));
 	const double KnifeAge = AfterDraw(Age(Visual.KnifeSwings));
-	const double ActionAge = KnifeAge >= 0.0 && (ShotAge < 0.0 || KnifeAge < ShotAge) ? KnifeAge : ShotAge;
+	const int32 ThrowEnd = Algo::UpperBoundBy(Visual.UtilityThrows, Tick, &FUtilityThrow::Tick);
+	const FUtilityThrow* LastThrow = ThrowEnd > 0 && Visual.UtilityThrows[ThrowEnd - 1].Tick >= LastRoundStart
+		? &Visual.UtilityThrows[ThrowEnd - 1] : nullptr;
+	const double ThrowAge = LastThrow ? (Tick - LastThrow->Tick) / Scene->Meta.TickRate : -1.0;
+	const FName HeldWeapon = DrawWeaponSets.IsValidIndex(Sample.Weapon) ? DrawWeaponSets[Sample.Weapon] : NAME_None;
+	const FUtilityThrow* BodyThrow = LastThrow;
+	double BodyThrowAge = ThrowAge;
+	if (Visual.UtilityThrows.IsValidIndex(ThrowEnd) && Visual.UtilityThrows[ThrowEnd].Weapon == HeldWeapon)
+	{
+		const FUtilityThrow& Upcoming = Visual.UtilityThrows[ThrowEnd];
+		const double AgeBeforeRelease = (Tick - Upcoming.Tick) / Scene->Meta.TickRate;
+		if (AgeBeforeRelease >= -0.5334)
+		{
+			BodyThrow = &Upcoming;
+			BodyThrowAge = AgeBeforeRelease;
+		}
+	}
+	double ActionAge = KnifeAge >= 0.0 && (ShotAge < 0.0 || KnifeAge < ShotAge) ? KnifeAge : ShotAge;
+	const FName C4Key(TEXT("c4"));
+	double PlantAge = -1.0;
+	if (HeldWeapon == C4Key)
+	{
+		const int32 PlantIndex = Algo::UpperBoundBy(Visual.Plants, Tick, [](const auto& Window) { return Window.Key; }) - 1;
+		if (Visual.Plants.IsValidIndex(PlantIndex) && Tick < Visual.Plants[PlantIndex].Value)
+		{
+			PlantAge = (Tick - Visual.Plants[PlantIndex].Key) / Scene->Meta.TickRate;
+		}
+	}
+	const double HeldThrowAge = LastThrow && LastThrow->Weapon == HeldWeapon ? AfterDraw(ThrowAge) : -1.0;
+	if (HeldThrowAge >= 0.0 && (ActionAge < 0.0 || HeldThrowAge < ActionAge)) { ActionAge = HeldThrowAge; }
 	const double ReloadAge = AfterDraw(Age(Visual.Reloads));
 	const bool bReloadInterrupted = ShotAge >= 0.0 && ReloadAge > ShotAge;
 	const double ActiveReloadAge = bReloadInterrupted ? -1.0 : ReloadAge;
@@ -1122,14 +1299,15 @@ void AC2UReplayActor::PosePlayer(int32 Index, double Tick, bool bBeforeDeath, bo
 			{
 				LookRate = FVector2D(FRotator::NormalizeAxis(Sample.Yaw - EarlierLook.Yaw), Sample.Pitch - EarlierLook.Pitch) / LookDt;
 			}
-			Proxy->ApplyViewAnimation(bInspect ? InspectAge : -1.0, ActionAge, ActiveReloadAge,
+			Proxy->ApplyViewAnimation(bInspect && PlantAge < 0.0 ? InspectAge : -1.0, PlantAge >= 0.0 ? PlantAge : ActionAge, ActiveReloadAge,
 				DrawAge, ViewTravel, ReplaySeconds(Tick), Proxy->GetActorQuat().UnrotateVector(ToVector(Sample.Velocity)),
-				Proxy->GetActorQuat().UnrotateVector(Acceleration), Sample.DuckAmount, Sample.bAirborne, Sample.bScoped, bReloadEmpty, PreviousInspects, LookRate);
+				Proxy->GetActorQuat().UnrotateVector(Acceleration), Sample.DuckAmount, Sample.bAirborne, Sample.bScoped, bReloadEmpty, PreviousInspects, LookRate, ViewBobPhase, ViewLean);
 		}
 		ApplyAgent(Index, Sample, GaitCycles, Tick,
 			ShotAge >= 0.0 || ReloadAge >= 0.0 ? -1.0 : DrawAge, ActiveReloadAge, bReloadInterrupted,
-			DrawWeaponSets.IsValidIndex(Sample.Weapon) ? DrawWeaponSets[Sample.Weapon] : NAME_None,
-			Visual.Motion[I], bPoseFirstPerson);
+			HeldWeapon, Visual.Motion[I], bPoseFirstPerson,
+			PlantAge >= 0.0 ? PlantAge : (!BodyThrow || (ShotAge >= 0.0 && ShotAge < BodyThrowAge) ? -1.0 : BodyThrowAge),
+			PlantAge >= 0.0 ? C4Key : (BodyThrow ? BodyThrow->Weapon : NAME_None));
 		if (bPoseFirstPerson)
 		{
 			const C2U::FReplayScope Scope = C2U::SampleReplayScope(*Scene, Index, Tick, Sample);
@@ -1184,23 +1362,13 @@ void AC2UReplayActor::RegisterShot(int32 Index, bool bPlayAudio)
 	{
 		const APlayerController* Controller = GetWorld()->GetFirstPlayerController();
 		CombatEffects->PlayShotAudio(Start, Shot.bSilenced, Index, Shot.Weapon,
-			Controller && Controller->GetViewTarget() == Shooter);
+			Controller && Controller->GetViewTarget() == Shooter, Time);
 	}
+	const FCollisionQueryParams Params(SCENE_QUERY_STAT(C2UReplayBullet), true, this);
+	const FCollisionObjectQueryParams StaticWorld(ECC_WorldStatic);
 	const auto Trace = [&](const FVector& Origin, const FVector& End, FHitResult& Hit)
 	{
-		FCollisionQueryParams Params(SCENE_QUERY_STAT(C2UReplayBullet), true, this);
-		for (const AC2UPlayerProxy* Proxy : Proxies)
-		{
-			Params.AddIgnoredActor(Proxy);
-		}
-		for (const FCorpse& Corpse : Corpses)
-		{
-			if (const AC2URagdoll* Body = Corpse.Actor.Get())
-			{
-				Params.AddIgnoredActor(Body);
-			}
-		}
-		return GetWorld()->LineTraceSingleByChannel(Hit, Origin, End, ECC_Visibility, Params)
+		return IsValid(Map) && GetWorld()->LineTraceSingleByObjectType(Hit, Origin, End, StaticWorld, Params)
 			&& Hit.GetActor() == Map.Get();
 	};
 	if (!Shot.Impacts.IsEmpty())
@@ -1211,8 +1379,9 @@ void AC2UReplayActor::RegisterShot(int32 Index, bool bPlayAudio)
 			const double EndTime = ReplaySeconds(Impact.Key);
 			FHitResult Surface;
 			const FVector Direction = (Impact.Value - Start).GetSafeNormal();
-			const bool bSurface = Trace(Start, Impact.Value + Direction * 4.0, Surface)
-				&& FVector::DistSquared(Surface.ImpactPoint, Impact.Value) <= FMath::Square(24.0);
+			// Trace locally around the recorded endpoint, so a penetrated foreground wall cannot swallow the mark.
+			const bool bSurface = !Direction.IsNearlyZero()
+				&& Trace(Impact.Value - Direction * 24.0, Impact.Value + Direction * 12.0, Surface);
 			CombatEffects->AddTracer(Time, EndTime, Start, Impact.Value, Index + I * 173);
 			if (bSurface)
 			{
@@ -1285,7 +1454,7 @@ void AC2UReplayActor::RegisterHit(int32 Index)
 
 void AC2UReplayActor::SetPlaying(bool bInPlaying)
 {
-	bPlaying = bInPlaying;
+	bPlaying = bInPlaying && !bScrubbing;
 	if (!bPlaying && IsValid(CombatEffects))
 	{
 		CombatEffects->StopShotAudio();
@@ -1336,9 +1505,13 @@ void AC2UReplayActor::AdvancePresentation(double Tick, bool bSeek)
 	ON_SCOPE_EXIT
 	{
 		double Total = 0.0;
-		FString Line;
-		for (const auto& Section : Sections) { Total += Section.Value; Line += FString::Printf(TEXT(" %s=%.0f"), Section.Key, Section.Value); }
-		if (Total > 100.0) { UE_LOG(LogTemp, Log, TEXT("[perf] slow replay update %.0f ms:%s"), Total, *Line); }
+		for (const auto& Section : Sections) { Total += Section.Value; }
+		if (Total > 100.0)
+		{
+			FString Line;
+			for (const auto& Section : Sections) { Line += FString::Printf(TEXT(" %s=%.0f"), Section.Key, Section.Value); }
+			UE_LOG(LogTemp, Log, TEXT("[perf] slow replay update %.0f ms:%s"), Total, *Line);
+		}
 	};
 	const double PreviousTick = CurrentTick;
 	CurrentTick = FMath::Clamp(Tick, static_cast<double>(Scene->Meta.FirstTick), static_cast<double>(Scene->Meta.LastTick));
@@ -1366,13 +1539,17 @@ void AC2UReplayActor::AdvancePresentation(double Tick, bool bSeek)
 		if (CombatEffects)
 		{
 			CombatEffects->LoadAreaFires(*Scene);
+			CombatEffects->LoadPlantedBombs(*Scene);
 		}
 	}
+	const bool bMixAudio = IsValid(CombatEffects) && CombatEffects->IsOfflineAudioMixActive();
+	const double AudioPreviousTick = bCaptureAudioFirstFrame ? PreviousTick - 1.e-6 : PreviousTick;
 	if (CombatEffects)
 	{
 		while (Shots.IsValidIndex(NextShot) && Shots[NextShot].Tick <= CurrentTick)
 		{
-			const bool bPlayAudio = !bRebuild && bPlaying && GetWorld()->AllowAudioPlayback() && Shots[NextShot].Tick > PreviousTick;
+			const bool bPlayAudio = bPlaying && !bSeek && (!bRebuild || bMixAudio)
+				&& (bMixAudio || GetWorld()->AllowAudioPlayback()) && Shots[NextShot].Tick > AudioPreviousTick;
 			RegisterShot(NextShot++, bPlayAudio);
 		}
 		while (Hits.IsValidIndex(NextHit) && Hits[NextHit].Tick <= CurrentTick)
@@ -1381,7 +1558,7 @@ void AC2UReplayActor::AdvancePresentation(double Tick, bool bSeek)
 		}
 	}
 	Mark(TEXT("combat"));
-	AdvanceReplayAudio(PreviousTick, bSeek, RoundStart);
+	AdvanceReplayAudio(AudioPreviousTick, bSeek, RoundStart);
 	Mark(TEXT("audio"));
 	const double EarliestDeath = FMath::Max<double>(RoundStart, CurrentTick - CorpseLifetime * Scene->Meta.TickRate);
 	const int32 FirstDeath = Algo::LowerBoundBy(Deaths, bRebuild ? EarliestDeath : FMath::Max(EarliestDeath, PreviousTick), &FDeath::Tick);
@@ -1409,7 +1586,9 @@ void AC2UReplayActor::AdvancePresentation(double Tick, bool bSeek)
 		const double Age = (CurrentTick - Death.Tick) / Scene->Meta.TickRate;
 		if (Body && Body->Initialize(Parts, Velocity, Direction, CorpseLifetime, bRebuild ? Age : 0.0))
 		{
-			Body->SetAgentAppearance(Players[Death.Victim].AgentPath);
+			// Interactive deaths reuse the alive model without a cold import on the kill frame.
+			Body->SetAgentAppearance(Players[Death.Victim].AgentPath,
+				GetWorld()->GetFirstPlayerController<AC2UPlayerController>() && !AC2UGameMode::IsRecordingProcess());
 			Body->SetReplayPaused(!bPlaying);
 			Corpses[Death.Victim] = {Body, Death.Tick, Death.RespawnTick};
 		}
@@ -1439,9 +1618,18 @@ void AC2UReplayActor::AdvancePresentation(double Tick, bool bSeek)
 	if (IsValid(CombatEffects))
 	{
 		SampleCombatView();
+		const bool bAdvanceBombAudio = !bSeek && (!bRebuild || bMixAudio) && bPlaying
+			&& CurrentTick > AudioPreviousTick && (bMixAudio || GetWorld()->AllowAudioPlayback());
+		CombatEffects->EvaluatePlantedBomb(ReplaySeconds(CurrentTick),
+			bAdvanceBombAudio ? TOptional<double>(ReplaySeconds(AudioPreviousTick)) : TOptional<double>());
 	}
 	Mark(TEXT("players"));
 	UpdateSpectatorCamera();
+	if (bMixAudio)
+	{
+		CombatEffects->AdvanceOfflineAudioMix(ReplaySeconds(CurrentTick), CaptureAudioListener());
+		bCaptureAudioFirstFrame = false;
+	}
 	Mark(TEXT("view"));
 	C2U::UpdateReplaySmoke(*this, *Scene, CurrentTick);
 	Mark(TEXT("smoke"));

@@ -19,13 +19,12 @@ protected:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 private:
-	void InitializeReplayHUD(AC2UPlayerController& Controller);
+	void InitializeReplayHUD(AC2UPlayerController& Controller, bool bKillFeedOnly);
 	void DrawScope();
 	void DrawCrosshair();
 
 	TSharedPtr<SWidget> ReplayOverlay;
 	TWeakObjectPtr<ULocalPlayer> OverlayPlayer;
-	bool bLoadedScopeAssets = false;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UTexture2D> ScopeCircle;

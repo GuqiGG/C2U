@@ -25,11 +25,14 @@ struct FLocomotionState
 	FName DrawWeaponSet = NAME_None; // Canonical weapon key for the worldmodel clip.
 	double ReloadAge = -1.0; // Replay seconds since the most recent uninterrupted reload.
 	bool bReloading = false; // Demo state when no reload event clock is available.
+	double ThrowAge = -1.0; // Replay seconds relative to release. -1 disables the layer.
+	FName ThrowWeaponSet = NAME_None; // Canonical key of the thrown item, even after a weapon switch.
 };
 
 // Game-thread sampler. On success OutLocal contains one parent-relative transform per bone.
 // Missing base clips leave OutLocal untouched and return false; optional layers can fall back to the base pose.
-// OutLeftDrawWeight reports the actual deploy layer on the support wrist (zero without its track).
+// OutLeftDrawWeight reports the deploy layer on the support wrist (zero without its track).
+// OutThrowWeight reports the throw layer on the animated pose (zero without compatible tracks).
 bool SampleLocomotion(const FReferenceSkeleton& Skeleton, const FLocomotionState& State,
-	TArray<FTransform>& OutLocal, float* OutLeftDrawWeight = nullptr);
+	TArray<FTransform>& OutLocal, float* OutLeftDrawWeight = nullptr, float* OutThrowWeight = nullptr);
 }

@@ -62,6 +62,11 @@ const FName IdleName(TEXT("idle"));
 const FName CrouchIdleName(TEXT("idle_crouch"));
 const FName DrawStandingName(TEXT("standing"));
 const FName DrawCrouchedName(TEXT("crouched"));
+const FName ThrowStandingName(TEXT("throw"));
+const FName ThrowCrouchedName(TEXT("throw_crouch"));
+// The clips lack a release event. Use the start of WPN_DISABLE_HAND_IK.
+constexpr double StandingThrowRelease = 15.0 / 30.0;
+constexpr double CrouchedThrowRelease = 16.0 / 30.0;
 const FName SpineBaseName(TEXT("spine_0"));
 const FName LandName(TEXT("land"));
 const FName CrouchLandName(TEXT("land_crouch"));
@@ -641,6 +646,30 @@ void AddDrawClip(FBlend& Blend, FClipSet& Set, FName Key, double Weight, double 
 	AddFrameSample(Blend, *Clip, Weight * Alpha, Age / Clip->Duration);
 }
 
+void AddThrowClips(FBlend& Blend, FClipSet& Set, double Crouch, double Age, bool bPlant)
+{
+	const FClip* Standing = FindClip(Set, ThrowStandingName);
+	const FClip* Crouched = FindClip(Set, ThrowCrouchedName);
+	const auto AddThrow = [&Blend, Age](const FClip* Clip, double StanceWeight, double ReleaseTime)
+	{
+		const double ClipTime = Age + ReleaseTime;
+		if (!Clip || ClipTime < 0.0 || ClipTime >= Clip->Duration || StanceWeight <= UE_SMALL_NUMBER)
+		{
+			return;
+		}
+		const double FadeIn = FMath::Min(0.05, Clip->Duration * 0.25);
+		const double FadeOut = FMath::Min(0.15, Clip->Duration * 0.25);
+		const double Weight = StanceWeight * FMath::SmoothStep(0.0, FadeIn, ClipTime)
+			* FMath::SmoothStep(0.0, FadeOut, Clip->Duration - ClipTime);
+		if (Weight > UE_SMALL_NUMBER)
+		{
+			AddFrameSample(Blend, *Clip, Weight, ClipTime / Clip->Duration);
+		}
+	};
+	AddThrow(Standing, Crouched ? 1.0 - Crouch : 1.0, bPlant ? 0.0 : StandingThrowRelease);
+	AddThrow(Crouched, Standing ? Crouch : 1.0, bPlant ? 0.0 : CrouchedThrowRelease);
+}
+
 void AddDirectionalClips(FBlend& Blend, FClipSet& Set, const FName (&Keys)[DirectionCount],
 	double Direction, double Weight, double Phase)
 {
@@ -933,11 +962,15 @@ bool BakeNativeLocomotion(const FString& SourceDirectory, const FString& OutputF
 #endif
 
 bool SampleLocomotion(const FReferenceSkeleton& Skeleton, const FLocomotionState& State,
-	TArray<FTransform>& OutLocal, float* OutLeftDrawWeight)
+	TArray<FTransform>& OutLocal, float* OutLeftDrawWeight, float* OutThrowWeight)
 {
 	if (OutLeftDrawWeight)
 	{
 		*OutLeftDrawWeight = 0.0f;
+	}
+	if (OutThrowWeight)
+	{
+		*OutThrowWeight = 0.0f;
 	}
 	if (!FMath::IsFinite(State.LocalVelocity.X) || !FMath::IsFinite(State.LocalVelocity.Y)
 		|| !FMath::IsFinite(State.CrouchAlpha) || !FMath::IsFinite(State.Phase) || !FMath::IsFinite(State.TimeSeconds))
@@ -1022,6 +1055,15 @@ bool SampleLocomotion(const FReferenceSkeleton& Skeleton, const FLocomotionState
 		}
 	}
 
+	FBlend ThrowBlend;
+	if (FMath::IsFinite(State.ThrowAge) && State.ThrowAge >= -CrouchedThrowRelease)
+	{
+		if (FClipSet* Throw = Cache.FindDraw(State.ThrowWeaponSet))
+		{
+			AddThrowClips(ThrowBlend, *Throw, Crouch, State.ThrowAge, State.ThrowWeaponSet == FName(TEXT("c4")));
+		}
+	}
+
 	const TArray<FTransform>& Reference = Skeleton.GetRefBonePose();
 	const FTransform RootInverse(Reference[RootIndex].GetRotation().Inverse());
 	OutLocal = Reference;
@@ -1061,6 +1103,17 @@ bool SampleLocomotion(const FReferenceSkeleton& Skeleton, const FLocomotionState
 		if (!LandBlend.IsEmpty())
 		{
 			ApplyLanding(LandBlend, BoneName, ParentName, RootInverse, bRootChild, Output);
+		}
+		if (!ThrowBlend.IsEmpty() && IsUpperBody(Skeleton, BoneIndex))
+		{
+			FTransform ThrowPose = Output;
+			const float Weight = FMath::Min(1.0f, BlendTracks(ThrowBlend, BoneName, ParentName,
+				Reference[BoneIndex], RootInverse, bRootChild, bWeaponSocket, ThrowPose));
+			Output.BlendWith(ThrowPose, Weight);
+			if (OutThrowWeight && !bWeaponSocket)
+			{
+				*OutThrowWeight = FMath::Max(*OutThrowWeight, Weight);
+			}
 		}
 	}
 	return true;

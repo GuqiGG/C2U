@@ -20,6 +20,28 @@ PROP = unreal.MaterialProperty
 SAMPLER = unreal.MaterialSamplerType
 
 
+WETNESS = "C2UWetness"
+WAXY_WET_REFLECTIONS = "C2UWaxyWetReflections"
+
+
+def weather_collection():
+    collection = get_or_create(
+        "MPC_C2U_Weather", unreal.MaterialParameterCollection, unreal.MaterialParameterCollectionFactoryNew,
+    )
+    # Preserve the parameter GUID on reruns, including any previously saved graphs.
+    parameters = list(collection.get_editor_property("scalar_parameters"))
+    names = {str(parameter.get_editor_property("parameter_name")) for parameter in parameters}
+    missing = {WETNESS, WAXY_WET_REFLECTIONS} - names
+    if missing:
+        for name in sorted(missing):
+            parameter = unreal.CollectionScalarParameter()
+            parameter.set_editor_properties({"parameter_name": name, "default_value": 0.0})
+            parameters.append(parameter)
+        collection.set_editor_property("scalar_parameters", parameters)
+        save(collection)
+    return collection
+
+
 def load(path):
     asset = unreal.load_asset(path)
     if asset is None:
@@ -134,6 +156,74 @@ class Graph:
         return node
 
 
+def waxy_wet_reflections(graph, collection, surface, *, dry_color, dry_roughness, dry_normal):
+    geometry_normal = graph.node("VertexNormalWS")
+    position = graph.node("WorldPosition")
+    wax = graph.node("CollectionParameter", collection=collection, parameter_name=WAXY_WET_REFLECTIONS)
+    up = graph.custom(
+        "C2U Surface Slope", "return smoothstep(0.25, 0.90, GeomNormal.z);",
+        unreal.CustomMaterialOutputType.CMOT_FLOAT1, GeomNormal=geometry_normal,
+    )
+    # Wet walls retain diffuse texture while their reflections use a smoother normal.
+    # Continuous world-space variation avoids visible seams across neighboring map slots.
+    film = graph.custom(
+        "C2U Waxy Wet Film", """
+if (Enabled <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+float3 p = Position * 0.008;
+float variation = 0.5 + 0.22 * sin(dot(p, float3(1.1, 0.7, 0.45)))
+    + 0.18 * sin(dot(p, float3(-0.7, 1.6, 0.8)));
+float film = saturate(Enabled) * smoothstep(-0.65, -0.15, GeomNormal.z);
+// Keep floor detail beneath the wet film on upward-facing faces and slopes.
+float floorWeight = smoothstep(0.02, 0.25, GeomNormal.z);
+float floorRoughness = lerp(0.17, 0.23, Up) + 0.04 * variation;
+float floorFlattening = lerp(0.39, 0.28, Up) + 0.08 * variation;
+return float4(film, lerp(0.024 + 0.020 * variation, floorRoughness, floorWeight),
+    lerp(0.90 + 0.05 * variation, floorFlattening, floorWeight), lerp(0.32, 0.0, floorWeight));
+""",
+        unreal.CustomMaterialOutputType.CMOT_FLOAT4,
+        Enabled=wax, GeomNormal=geometry_normal, Position=position, Up=up,
+    )
+    # The optional polish adds a directional mirror response and suppresses micro-normals.
+    film_weight = graph.node("ComponentMask", r=True)
+    film_roughness = graph.node("ComponentMask", g=True)
+    film_normal = graph.node("ComponentMask", b=True)
+    film_metallic = graph.node("ComponentMask", a=True)
+    for channel in (film_weight, film_roughness, film_normal, film_metallic):
+        graph.link(film, channel)
+
+    def blend(a, b, weight):
+        return graph.math("LinearInterpolate", A=a, B=b, Alpha=weight)
+
+    surface_color, surface_roughness, surface_normal, surface_specular, surface_metallic = surface
+    floor_weight = graph.custom("C2U Floor Blend", "return smoothstep(0.02, 0.25, GeomNormal.z);",
+        unreal.CustomMaterialOutputType.CMOT_FLOAT1, GeomNormal=geometry_normal)
+    wax_color = graph.math("Multiply", A=dry_color, B=blend(graph.constant(0.88), graph.constant(0.96), floor_weight))
+    wax_roughness = graph.math("Min", A=dry_roughness, B=film_roughness)
+    wax_specular = graph.math("Max", A=surface_specular, B=blend(graph.constant(0.88), graph.constant(0.56), floor_weight))
+    flat_normal = graph.node("Constant3Vector", constant=unreal.LinearColor(0, 0, 1, 1))
+    wax_normal = blend(dry_normal, flat_normal, film_normal)
+    return (
+        blend(surface_color, wax_color, film_weight),
+        blend(surface_roughness, wax_roughness, film_weight),
+        blend(surface_normal, wax_normal, film_weight),
+        blend(surface_specular, wax_specular, film_weight),
+        blend(surface_metallic, graph.math("Max", A=surface_metallic, B=film_metallic), film_weight),
+    )
+
+
+WAXY_SURFACE_PROPERTIES = (PROP.MP_BASE_COLOR, PROP.MP_ROUGHNESS, PROP.MP_NORMAL, PROP.MP_SPECULAR, PROP.MP_METALLIC)
+
+
+def connect_waxy_opaque(material, collection):
+    graph = Graph(material)
+    surface = tuple((EDIT.get_material_property_input_node(material, prop),
+                     EDIT.get_material_property_input_node_output_name(material, prop))
+                    for prop in WAXY_SURFACE_PROPERTIES)
+    waxed_surface = waxy_wet_reflections(graph, collection, surface, dry_color=surface[0], dry_roughness=surface[1], dry_normal=surface[2])
+    for prop, output in zip(WAXY_SURFACE_PROPERTIES, waxed_surface):
+        graph.connect(output, prop)
+
+
 def channel(source, name):
     return source[0], name
 
@@ -157,7 +247,7 @@ def parallax_offset(graph, orm_texture, orm_uv, pom_function):
     )
 
 
-def build_master(name, blend, pom_function, uv_function, defaults):
+def build_master(name, blend, pom_function, uv_function, defaults, *, wax_collection=None):
     material = get_or_create(name, unreal.Material, unreal.MaterialFactoryNew)
     EDIT.delete_all_material_expressions(material)
     material.set_editor_properties({
@@ -230,11 +320,17 @@ def build_master(name, blend, pom_function, uv_function, defaults):
         else:
             graph.connect(opacity, PROP.MP_OPACITY)
 
+    if wax_collection is not None:
+        connect_waxy_opaque(material, wax_collection)
+    compile_material(material)
+    return material
+
+
+def compile_material(material):
     EDIT.layout_material_expressions(material)
     errors = list(EDIT.recompile_material(material))
     if errors:
         raise RuntimeError(f"Could not compile {material.get_path_name()}: {errors}")
-    return material
 
 
 def build_two_sided(master):
@@ -259,9 +355,11 @@ def main():
         ("Masked", unreal.BlendMode.BLEND_MASKED),
         ("Translucent", unreal.BlendMode.BLEND_TRANSLUCENT),
     )
+    collection = weather_collection()
     generated = []
     for suffix, blend in blends:
-        master = build_master(f"M_C2U_{suffix}", blend, pom, texcoords, defaults)
+        master = build_master(f"M_C2U_{suffix}", blend, pom, texcoords, defaults,
+                              wax_collection=collection if suffix == "Opaque" else None)
         generated.extend((master, build_two_sided(master)))
     for asset in generated:
         save(asset)

@@ -117,7 +117,16 @@ powershell -ExecutionPolicy Bypass -File scripts/play.ps1 -Time 21         # 打
 - **下雨 = 夜里**（用户要求）：开暴雨时时间自动跳到当地天文夜（太阳 −18°，`StormTwilightElevationDeg`；无交点时 22:30），不再是 −5.5° 黄昏。暴雨夜单独的自动曝光范围 `StormNightExposureEV100 = (-0.2, 2.5)`（晴夜仍是 (-1.5, 3.5)），去掉了夜间 +0.65 曝光补偿，补光 1.35 → 0.7 lux；之前曝光会把夜里拉成白天。雨丝夜间亮度 0.7 → 1.6，不透明度 0.32 → 0.2 → 0.05（用户要求 5%）。查看器帧率上限 60（`t.MaxFPS`，在 `AC2UGameMode::StartPlay` 设置，录制进程不设）。新增面板「夜间亮度」滑块（`NightLift` 0–1，默认 0.5，曝光下限最多再降 3.5 档，存 `GameUserSettings` 的 `C2U.Viewer`，导出通过 `-NightLift`/`-C2UNightLift=` 带上）。效果：天是黑的，路灯/门洞灯在水里反光，雨丝可见。`SkySnapshots` 的湿地面对比改在下雨的白天做，夜雨只检查不是全黑（fill 0.187）。
 - 用户反馈“太暗了，啥也看不见”→ 加了「夜间亮度」滑块（默认 50%）；雨不透明度按用户要求定为 5%；查看器帧率上限 60（用户不在意性能）。
 - **当前状态（12-04 收尾）**：上面最后三项（夜间亮度滑块、雨不透明度 5%、帧率上限 60）**还没编译、没测**——当时用户的查看器开着（Live Coding 锁住编译）。下次先关查看器编译 `C2URendererEditor`，再导出 85 s / 76 s 暴雨帧看亮度和雨。全部改动仍未提交。
-- **项目主页 + 仓库**：`site/index.html`（中文单页，纯 HTML/CSS，截图在 `site/assets`，可直接用 GitHub Pages 发布 `site/`）。仓库远程 `origin` = https://github.com/GuqiGG/C2U（公开），首个完整提交已在本地，**由用户自己 push**。
+- **项目主页 + 仓库**：`site/index.html`（中文单页，纯 HTML/CSS/少量 JS，素材在 `site/assets`，可直接用 GitHub Pages 发布 `site/`）。
+  - 首屏背景是导出片段 `assets/clip.mp4`（8 s，1280 宽，3.1 MB，封面 `clip-poster.jpg`）：**页面滚动时播放、停止滚动约 0.16 s 后暂停**（用户要的效果，不是“滚到视频区才播”）；首屏和夜雨横幅有视差（`data-parallax`，系统开了“减少动态效果”时关闭）。
+  - 下载区：源码 ZIP（`archive/refs/heads/main.zip`）、`git clone`、安装包标“即将推出”。网站改动**还没提交/推送**。
+  - 仓库 https://github.com/GuqiGG/C2U（公开）是 **SHA-256 对象格式**，本地项目仓库是 SHA-1，不能直接 push/fetch。12-05 的做法：克隆到 `target/c2u-remote`（sha256），`git fast-export | git fast-import` 导入本地历史，合并 GitHub 的初始提交（README 保留项目版，加上用户那行英文简介），从那里 push，远程 main = `53d6c77`。想把项目 `.git` 换成 sha256 那份时 `.git` 被占用没换成；以后推送要么在 `target/c2u-remote` 里提交，要么关掉占用后替换 `.git`（旧的改名备份）。
+  - 推送后才发现：`renderer/Content/C2U/Characters/T_C2U_PlayerWeaveNormal.uasset` 里含本机用户名（源图路径），已公开。
+- **能不能发 release exe：暂时不能**（用户 12-05 问过）。原因：
+  1. 查看器靠编辑器二进制跑（`UnrealEditor.exe -game`）。插件里 23 处 `WITH_EDITOR`：贴图运行时压缩在打包版里直接跳过（4096 贴图未压缩约 85 MB/张，会爆内存）；导出录制调用 `UnrealEditor-Cmd`；Niagara/材质生成器只在编辑器里。要出 exe 得先改成导出时预压缩/预处理，再 Cook + Package 并实测。
+  2. 安装包（`installer/`，计划 Tauri + NSIS，含主程序、插件、Source2Viewer）一行没写。
+  3. 这台机器没有 `gh`/GitHub 令牌，Claude 建不了 Release；exe 做好后用户网页上传，或装好 `gh` 登录后再做。
+  - 网站下载区已如实写“即将推出”。打包版建议单独开一个会话做。
 - 待做：落地水花（引擎原生方式：Niagara 第二个发射器，在遮挡图/水面高度上生成）；水面波纹中心的黑点；画面里有其他玩家时的姿势检查。
 
 ### 进度记录（2026-12-03 晚）

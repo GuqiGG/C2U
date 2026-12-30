@@ -34,6 +34,7 @@ class UC2UWetnessSubsystem : public UTickableWorldSubsystem
 
 public:
 	static void UseInWorld(UWorld* World);
+	void SetWaxyWetReflectionsEnabled(bool bEnabled);
 	virtual bool IsTickable() const override { return Collection != nullptr; }
 	virtual bool IsTickableWhenPaused() const override { return true; }
 	virtual void Tick(float DeltaTime) override;
@@ -45,6 +46,7 @@ private:
 	TWeakObjectPtr<AC2USkyActor> Sky;
 	bool bTriedLoad = false;
 	bool bWasStormEnabled = false;
+	bool bWaxyWetReflectionsEnabled = false;
 };
 
 UCLASS()
@@ -90,7 +92,7 @@ public:
 
 #if WITH_EDITOR
 	// Generates local editor assets outside project Content.
-	bool GenerateNativeMap(const FString& GltfPath, FString& OutError);
+	bool GenerateNativeMap(const FString& GltfPath, FString& OutError, bool bReuseExisting = false);
 #endif
 	// Enables the commit guard and the preview switch texture cap. Movie export uses the guard at full resolution.
 	bool bUseSwitchMemoryBudget = false;
@@ -115,6 +117,7 @@ public:
 	// Changes LightIntensityScale on the loaded fixtures. They stay on at every time of day.
 	UFUNCTION(BlueprintCallable, Category = "C2U")
 	void SetLightIntensityScale(float Scale);
+	void PrepareWetReflectionMaterials();
 
 	// Called by the sky as solar position or storm weather changes.
 	void SetFixtureSunElevation(float ElevationDeg, bool bStormEnabled = false);

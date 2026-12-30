@@ -27,6 +27,7 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
+#include "Math/RandomStream.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformMemory.h"
 #include "RenderingThread.h"
@@ -60,12 +61,14 @@ namespace
 const FName EmissiveStrengthParam(TEXT("emissiveStrength"));
 const FName EmissiveFactorParam(TEXT("emissiveFactor"));
 const FName WetnessParam(TEXT("C2UWetness"));
-// Keep the original photometry at night. In daylight, lift weaker fixtures enough to
-// show a local pool of light against the sun and boost the masked emitter separately.
+const FName WaxyWetReflectionsParam(TEXT("C2UWaxyWetReflections"));
+// Keep the original photometry at night and compensate local fixtures in daylight.
 constexpr float DayFixtureBoost = 60.f;
 constexpr float DayEmissiveGain = 80.f * DayFixtureBoost;
-// Reduce the extra daylight power under cloud cover, keeping the original
-// fixture photometry as the lower bound so lamps still give readable reflections.
+// The export uses one daylight-oriented emissive strength for every lit surface.
+// Cap the strength under night exposure so windows/signs can glow without flooding Lumen.
+constexpr float MaxNightEmissiveStrength = 100.f;
+// Power is blended in exposure stops. Retain a quarter of the extra stops under clouds.
 constexpr float StormFixtureDaylightScale = 0.24f;
 
 #if WITH_EDITOR
@@ -150,10 +153,20 @@ bool GatherNativeMeshIndices(UglTFRuntimeAsset& Source, int32 Index, int32 Depth
 }
 #endif
 
-float FixturePower(float Lumens, float Daylight, float UserScale)
+float FixturePower(float Lumens, float RangeCm, float Daylight, float UserScale)
 {
-	const float DayPower = (Lumens * 48.f + 1280.f * FMath::Sqrt(FMath::Max(0.f, Lumens))) * DayFixtureBoost;
-	return FMath::Lerp(Lumens, DayPower, Daylight) * UserScale;
+	// Wide, high-powered authored lights already cover whole spaces. Keep their photometry
+	// in daylight as well; the compensation is intended for small pools of local light.
+	const float LocalCompensation = 1.f - FMath::SmoothStep(4000.f, 10000.f, Lumens)
+		* FMath::SmoothStep(1500.f, 3000.f, RangeCm);
+	const float DayGain = (48.f + 1280.f / FMath::Sqrt(FMath::Max(Lumens, 1.f))) * DayFixtureBoost;
+	return Lumens * FMath::Pow(DayGain, Daylight * LocalCompensation) * UserScale;
+}
+
+float FixtureEmissiveStrength(float ExportedStrength, float Daylight)
+{
+	const float NightStrength = FMath::Min(ExportedStrength, MaxNightEmissiveStrength);
+	return NightStrength * FMath::Pow(ExportedStrength / NightStrength * DayEmissiveGain, Daylight);
 }
 
 UMaterialInterface* LoadMaster(const TCHAR* Name)
@@ -164,11 +177,6 @@ UMaterialInterface* LoadMaster(const TCHAR* Name)
 
 bool IsWetGroundMaterial(const FJsonObject& Material)
 {
-	FString AlphaMode;
-	if (Material.TryGetStringField(TEXT("alphaMode"), AlphaMode) && AlphaMode != TEXT("OPAQUE"))
-	{
-		return false;
-	}
 	const TSharedPtr<FJsonObject>* Extras = nullptr;
 	const TSharedPtr<FJsonObject>* Vmat = nullptr;
 	FString Path;
@@ -235,19 +243,33 @@ FglTFRuntimeMaterialsConfig BuildMapMaterials(const UglTFRuntimeAsset& Asset, bo
 		bool bHasHeight = false;
 		const bool bUsePOM = bUseParallax && (*Material)->TryGetObjectField(TEXT("extras"), Extras)
 			&& (*Extras)->TryGetBoolField(TEXT("c2uHeight"), bHasHeight) && bHasHeight;
-		if (IsWetGroundMaterial(**Material))
+		FString AlphaMode;
+		const bool bOpaque = !(*Material)->TryGetStringField(TEXT("alphaMode"), AlphaMode) || AlphaMode == TEXT("OPAQUE");
+		if (bOpaque)
 		{
 			bool bTwoSided = false;
 			(*Material)->TryGetBoolField(TEXT("doubleSided"), bTwoSided);
-			const TCHAR* MasterName = bUsePOM
-				? (bTwoSided ? TEXT("WetGroundPOM_TwoSided") : TEXT("WetGroundPOM"))
-				: (bTwoSided ? TEXT("WetGround_TwoSided") : TEXT("WetGround"));
-			UMaterialInterface** Loaded = WetMasters.Find(FName(MasterName));
-			UMaterialInterface* Master = Loaded ? *Loaded : WetMasters.Add(FName(MasterName), LoadMaster(MasterName));
-			if (Master)
+			const TCHAR* MasterName = nullptr;
+			if (IsWetGroundMaterial(**Material))
 			{
-				Config.MaterialsOverrideMap.Add(Index, Master);
-				continue;
+				MasterName = bUsePOM
+					? (bTwoSided ? TEXT("WetGroundPOM_TwoSided") : TEXT("WetGroundPOM"))
+					: (bTwoSided ? TEXT("WetGround_TwoSided") : TEXT("WetGround"));
+			}
+			else if (!bUsePOM)
+			{
+				MasterName = bTwoSided ? TEXT("WaxyOpaque_TwoSided") : TEXT("WaxyOpaque");
+			}
+			if (MasterName)
+			{
+				const FName Key(MasterName);
+				UMaterialInterface** Loaded = WetMasters.Find(Key);
+				UMaterialInterface* Master = Loaded ? *Loaded : WetMasters.Add(Key, LoadMaster(MasterName));
+				if (Master)
+				{
+					Config.MaterialsOverrideMap.Add(Index, Master);
+					continue;
+				}
 			}
 		}
 		if (bUsePOM)
@@ -389,8 +411,28 @@ void UC2UWetnessSubsystem::UseInWorld(UWorld* World)
 			TEXT("/Game/C2U/Materials/MPC_C2U_Weather.MPC_C2U_Weather"), nullptr, LOAD_NoWarn);
 		if (Wetness->Collection)
 		{
+			World->GetParameterCollectionInstance(Wetness->Collection)->SetScalarParameterValue(
+				WaxyWetReflectionsParam, Wetness->bWaxyWetReflectionsEnabled ? 1.f : 0.f);
 			Wetness->Tick(0.f);
 		}
+	}
+}
+
+void UC2UWetnessSubsystem::SetWaxyWetReflectionsEnabled(bool bEnabled)
+{
+	if (bWaxyWetReflectionsEnabled == bEnabled)
+	{
+		return;
+	}
+	bWaxyWetReflectionsEnabled = bEnabled;
+	if (Collection)
+	{
+		GetWorldRef().GetParameterCollectionInstance(Collection)->SetScalarParameterValue(
+			WaxyWetReflectionsParam, bEnabled ? 1.f : 0.f);
+	}
+	else if (bEnabled)
+	{
+		UseInWorld(GetWorld());
 	}
 }
 
@@ -497,6 +539,7 @@ bool AC2UMapActor::LoadMap(const FString& GltfPath, FString& OutError)
 	if (!bUsingNativeMap && !bMapLoadLowMemory)
 	{
 		MaterialsConfig = BuildMapMaterials(*SourceAsset, bUseParallaxMaterials, ParallaxHeightRatio);
+		MaterialsConfig.bLoadMipMaps = true;
 		SharedOrmTextures = FindSharedOrmTextures(*SourceAsset->GetParser()->GetJsonRoot());
 	}
 	const bool bMovieExport = FPlatformMisc::GetEnvironmentVariable(TEXT("C2U_MOVIE_MAP_BUDGET")) == TEXT("1");
@@ -772,7 +815,7 @@ struct FNativeMapWriter
 };
 }
 
-bool AC2UMapActor::GenerateNativeMap(const FString& GltfPath, FString& OutError)
+bool AC2UMapActor::GenerateNativeMap(const FString& GltfPath, FString& OutError, bool bReuseExisting)
 {
 	OutError.Reset();
 	const FString SourceStamp = NativeSourceStamp(GltfPath);
@@ -782,6 +825,20 @@ bool AC2UMapActor::GenerateNativeMap(const FString& GltfPath, FString& OutError)
 	{
 		OutError = FString::Printf(TEXT("Could not read source map %s"), *GltfPath);
 		return false;
+	}
+	if (bReuseExisting)
+	{
+		TMap<int32, UStaticMesh*> Existing;
+		if (TryLoadNativeMeshes(GltfPath, *Source, Scenes[0].RootNodesIndices, Existing))
+		{
+			UE_LOG(LogC2UMap, Display, TEXT("Reusing native packages for %s"), *GltfPath);
+			return true;
+		}
+		if (bMapLoadLowMemory)
+		{
+			OutError = TEXT("Insufficient system commit to verify the existing native packages");
+			return false;
+		}
 	}
 	TSet<int32> MeshIndices, Visited;
 	for (const int32 Root : Scenes[0].RootNodesIndices)
@@ -1016,9 +1073,7 @@ void AC2UMapActor::BuildStormWater()
 		return;
 	}
 
-	// Heavy rain floods the streets: a continuous sheet of shallow water over every open-air
-	// floor, following the ground like run-off. Steps and curbs taller than the water stay dry,
-	// interiors stay dry (the ground must see the sky).
+	// Build shallow rain pools with a runoff margin on connected, exposed ground.
 	constexpr double Depth = 15.0;
 	constexpr double CellSize = 40.0;
 	constexpr int32 MaxCells = 360;
@@ -1068,17 +1123,100 @@ void AC2UMapActor::BuildStormWater()
 			}
 		}
 	}
-	// Water level: ground + depth, smoothed between connected neighbours so the surface is
-	// level across a street and flows smoothly down slopes (two relaxation passes).
-	const auto Connected = [&](int32 A, int32 B)
+	const auto GridIndex = [&](int32 X, int32 Y)
 	{
-		return Ground[A] != Dry && Ground[B] != Dry && FMath::Abs(Ground[A] - Ground[B]) < Depth * 0.6;
+		return X >= 0 && X < NX && Y >= 0 && Y < NY ? Index(X, Y) : INDEX_NONE;
 	};
-	TArray<double> Level;
-	Level.SetNumUninitialized(NX * NY);
-	for (int32 I = 0; I < NX * NY; ++I)
+	const FIntPoint Sides[] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+	constexpr double MaxStep = Depth * 0.6;
+	const int32 CellCount = Ground.Num();
+	constexpr double Blocked = TNumericLimits<double>::Max();
+	TArray<FVector2D> EdgeGround;
+	EdgeGround.Init(FVector2D(Dry, Dry), CellCount);
+	const auto SampleEdge = [&](int32 A, int32 B)
 	{
-		Level[I] = Ground[I] == Dry ? Dry : Ground[I] + Depth;
+		if (A == INDEX_NONE || B == INDEX_NONE || Ground[A] == Dry || Ground[B] == Dry
+			|| FMath::Abs(Ground[A] - Ground[B]) >= MaxStep)
+		{
+			return Blocked;
+		}
+		// Cache the ground height between cell centers for each cardinal edge.
+		FVector2D& Edges = EdgeGround[FMath::Min(A, B)];
+		double& Edge = A / NX == B / NX ? Edges.X : Edges.Y;
+		if (Edge == Dry)
+		{
+			double MidZ;
+			const FVector2D Mid = (CellXY(A % NX, A / NX) + CellXY(B % NX, B / NX)) * 0.5;
+			Edge = SampleGround(Mid, MidZ) && FMath::Abs(MidZ - Ground[A]) < MaxStep
+				&& FMath::Abs(MidZ - Ground[B]) < MaxStep ? MidZ : Blocked;
+		}
+		return Edge;
+	};
+
+	// Threshold a continuous, world-scale noise field. There are no seed cells or
+	// equally spaced region boundaries, so puddles range from small lobes to broad clusters.
+	TBitArray<> Candidates(false, CellCount);
+	for (int32 Y = 0; Y < NY; ++Y)
+	{
+		for (int32 X = 0; X < NX; ++X)
+		{
+			const int32 I = Index(X, Y);
+			if (Ground[I] == Dry) { continue; }
+			const FVector2D P = CellXY(X, Y) / 520.0 + FVector2D(32.47, 84.16);
+			const FVector2D Warp(FMath::PerlinNoise2D(P * 0.63 + FVector2D(13.2, 71.8)),
+				FMath::PerlinNoise2D(P * 0.72 + FVector2D(89.7, 19.3)));
+			const FVector2D Q = P + 0.85 * Warp;
+			const double Basin = 0.59 * FMath::PerlinNoise2D(Q)
+				+ 0.27 * FMath::PerlinNoise2D(Q * 2.19 + FVector2D(58.7, 6.2))
+				+ 0.14 * FMath::PerlinNoise2D(Q * 4.07 + FVector2D(6.8, 51.6));
+			const double LocalThreshold = -0.075 + 0.13 * FMath::PerlinNoise2D(P * 0.31 + FVector2D(2.5, 27.4));
+			Candidates[I] = Basin > LocalThreshold;
+		}
+	}
+
+	// Keep complete 3x3 patches as the full-depth footprint of each pool.
+	TBitArray<> Core(false, CellCount);
+	for (int32 Y = 1; Y + 1 < NY; ++Y)
+	{
+		for (int32 X = 1; X + 1 < NX; ++X)
+		{
+			bool bWide = true;
+			for (int32 DY = -1; DY <= 1 && bWide; ++DY)
+			{
+				for (int32 DX = -1; DX <= 1; ++DX)
+				{
+					const int32 J = Index(X + DX, Y + DY);
+					if (!Candidates[J]
+						|| (DX < 1 && FMath::Abs(Ground[J] - Ground[J + 1]) >= MaxStep)
+						|| (DY < 1 && FMath::Abs(Ground[J] - Ground[J + NX]) >= MaxStep))
+					{
+						bWide = false;
+						break;
+					}
+				}
+			}
+			if (bWide)
+			{
+				for (int32 DY = -1; DY <= 1; ++DY)
+				{
+					for (int32 DX = -1; DX <= 1; ++DX)
+					{
+						Core[Index(X + DX, Y + DY)] = true;
+					}
+				}
+			}
+		}
+	}
+	TArray<double> Level;
+	Level.Init(Dry, CellCount);
+	TArray<int32> Frontier;
+	for (int32 I = 0; I < CellCount; ++I)
+	{
+		if (Core[I])
+		{
+			Level[I] = Ground[I] + Depth;
+			Frontier.Add(I);
+		}
 	}
 	for (int32 Pass = 0; Pass < 2; ++Pass)
 	{
@@ -1088,17 +1226,17 @@ void AC2UMapActor::BuildStormWater()
 			for (int32 X = 0; X < NX; ++X)
 			{
 				const int32 I = Index(X, Y);
-				if (Ground[I] == Dry)
+				if (!Core[I])
 				{
 					continue;
 				}
 				double Sum = Level[I] * 2.0, Weight = 2.0;
-				for (const FIntPoint& D : {FIntPoint(1, 0), FIntPoint(-1, 0), FIntPoint(0, 1), FIntPoint(0, -1)})
+				for (const FIntPoint& D : Sides)
 				{
-					const int32 NXp = X + D.X, NYp = Y + D.Y;
-					if (NXp >= 0 && NXp < NX && NYp >= 0 && NYp < NY && Connected(I, Index(NXp, NYp)))
+					const int32 J = GridIndex(X + D.X, Y + D.Y);
+					if (J != INDEX_NONE && Core[J] && SampleEdge(I, J) < FMath::Max(Level[I], Level[J]))
 					{
-						Sum += Level[Index(NXp, NYp)];
+						Sum += Level[J];
 						Weight += 1.0;
 					}
 				}
@@ -1108,63 +1246,193 @@ void AC2UMapActor::BuildStormWater()
 		Level = MoveTemp(Next);
 	}
 
+	// Grow the taper out from the original footprint. Each ring uses the preceding
+	// water level as a ceiling, and stops at unsupported or obstructed edges.
+	constexpr double ShoreDepth[] = {Depth * 0.90, Depth * 0.73, Depth * 0.51, Depth * 0.31, Depth * 0.15};
+	constexpr double MinShoreDepth = 1.0;
+	const int32 CoreCells = Frontier.Num();
+	TArray<double> ShoreLevel;
+	ShoreLevel.Init(Dry, CellCount);
+	for (const double TargetDepth : ShoreDepth)
+	{
+		TArray<int32> Next;
+		for (const int32 I : Frontier)
+		{
+			for (const FIntPoint& D : Sides)
+			{
+				const int32 J = GridIndex(I % NX + D.X, I / NX + D.Y);
+				if (J == INDEX_NONE || Level[J] != Dry || SampleEdge(I, J) >= Level[I])
+				{
+					continue;
+				}
+				const double Relief = FMath::PerlinNoise2D(CellXY(J % NX, J / NX) / 170.0 + FVector2D(42.5, 13.7));
+				const double Surface = FMath::Min(Ground[J] + TargetDepth * (1.0 + 0.22 * Relief), Level[I]);
+				if (Surface < Ground[J] + MinShoreDepth)
+				{
+					continue;
+				}
+				if (ShoreLevel[J] == Dry)
+				{
+					Next.Add(J);
+				}
+				ShoreLevel[J] = FMath::Max(ShoreLevel[J], Surface);
+			}
+		}
+		for (const int32 I : Next)
+		{
+			Level[I] = ShoreLevel[I];
+		}
+		Frontier = MoveTemp(Next);
+	}
+	const auto Connected = [&](int32 A, int32 B)
+	{
+		return A != INDEX_NONE && B != INDEX_NONE && Level[A] != Dry && Level[B] != Dry
+			&& SampleEdge(A, B) < FMath::Max(Level[A], Level[B]);
+	};
+
 	TArray<FglTFRuntimeMeshLOD> LODs;
 	FglTFRuntimeMeshLOD& LOD = LODs.AddDefaulted_GetRef();
 	LOD.bHasNormals = LOD.bHasTangents = LOD.bHasUV = LOD.bHasVertexColors = true;
 	FglTFRuntimePrimitive& Water = LOD.Primitives.AddDefaulted_GetRef();
 	Water.UVs.SetNum(1);
-	int32 WetCells = 0;
-	for (int32 Y = 0; Y < NY; ++Y)
+	const auto AddVertex = [&](const FVector2D& P, double Z, double Alpha)
 	{
-		for (int32 X = 0; X < NX; ++X)
+		Water.Positions.Add(FVector(P, Z) - Origin);
+		Water.Normals.Add(FVector::UpVector);
+		Water.Tangents.Emplace(1, 0, 0, 1);
+		Water.UVs[0].Add(P / 200.0);
+		Water.Colors.Emplace(1, 1, 1, Alpha);
+	};
+	// Trace an interpolated shoreline in tiles between the ground samples. Each
+	// clockwise run of connected wet corners is meshed independently so diagonal
+	// contacts and obstructed edges cannot join two pools.
+	const FIntPoint Corners[] = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+	const auto AddShoreVertex = [&](const FVector2D& P, int32 Reference)
+	{
+		double ShoreGround;
+		if (!SampleGround(P, ShoreGround) || FMath::Abs(ShoreGround - Ground[Reference]) >= MaxStep)
 		{
-			const int32 I = Index(X, Y);
-			if (Ground[I] == Dry)
+			ShoreGround = Ground[Reference] - MaxStep;
+		}
+		AddVertex(P, FMath::Min(ShoreGround, Level[Reference]) - 0.75, 0.0);
+	};
+	const auto ShoreCrossing = [&](const FVector2D& From, const FVector2D& To, int32 Wet, int32 Other)
+	{
+		// At walls, roofs and ledges keep the contour on the wet side of the cut.
+		const bool bOpenGround = SampleEdge(Wet, Other) < Level[Wet];
+		const double Noise = FMath::PerlinNoise2D((From + To) / 310.0 + FVector2D(29.4, 63.1));
+		// Two wet runs on opposite sides of a blocked edge must never overlap.
+		const double Fraction = bOpenGround ? 0.55 + 0.22 * Noise : FMath::Min(0.49, 0.46 + 0.05 * Noise);
+		return FMath::Lerp(From, To, Fraction);
+	};
+	const auto AddFan = [&](int32 Center, int32 Count)
+	{
+		for (int32 Corner = 0; Corner < Count; ++Corner)
+		{
+			Water.Indices.Add(Center);
+			Water.Indices.Add(Center + Corner + 1);
+			Water.Indices.Add(Center + (Corner + 1) % Count + 1);
+		}
+	};
+	const auto AddWetVertex = [&](const FVector2D& P, int32 I)
+	{
+		AddVertex(P, Level[I], FMath::Clamp((Level[I] - Ground[I]) / Depth, 0.0, 1.0));
+	};
+	for (int32 Y = -1; Y < NY; ++Y)
+	{
+		for (int32 X = -1; X < NX; ++X)
+		{
+			int32 Samples[4];
+			FVector2D Points[4];
+			bool Wet[4];
+			bool Joined[4];
+			for (int32 K = 0; K < 4; ++K)
 			{
+				Samples[K] = GridIndex(X + Corners[K].X, Y + Corners[K].Y);
+				Points[K] = CellXY(X + Corners[K].X, Y + Corners[K].Y);
+				Wet[K] = Samples[K] != INDEX_NONE && Level[Samples[K]] != Dry;
+			}
+			for (int32 K = 0; K < 4; ++K)
+			{
+				Joined[K] = Connected(Samples[K], Samples[(K + 1) % 4]);
+			}
+			const FVector2D TileCenter = (Points[0] + Points[2]) * 0.5;
+			if (Joined[0] && Joined[1] && Joined[2] && Joined[3])
+			{
+				const int32 Center = Water.Positions.Num();
+				double LevelSum = 0.0, DepthSum = 0.0;
+				for (int32 K = 0; K < 4; ++K)
+				{
+					LevelSum += Level[Samples[K]];
+					DepthSum += Level[Samples[K]] - Ground[Samples[K]];
+				}
+				AddVertex(TileCenter, LevelSum * 0.25, FMath::Clamp(DepthSum / (4.0 * Depth), 0.0, 1.0));
+				for (int32 K = 0; K < 4; ++K)
+				{
+					AddWetVertex(Points[K], Samples[K]);
+				}
+				AddFan(Center, 4);
 				continue;
 			}
-			// Each corner takes the mean level of the wet cells around it that are connected to
-			// this one, so neighbouring quads meet in one continuous sheet.
-			const FVector2D Center = CellXY(X, Y);
-			const FIntPoint CornerDirs[] = {{-1, -1}, {-1, 1}, {1, 1}, {1, -1}};
-			const int32 Base = Water.Positions.Num();
-			for (const FIntPoint& C : CornerDirs)
+			for (int32 First = 0; First < 4; ++First)
 			{
-				double Sum = 0.0, Count = 0.0;
-				int32 DryNeighbours = 0;
-				for (const FIntPoint& D : {FIntPoint(0, 0), FIntPoint(C.X, 0), FIntPoint(0, C.Y), C})
+				const int32 Previous = (First + 3) % 4;
+				if (!Wet[First] || Joined[Previous])
 				{
-					const int32 NXp = X + D.X, NYp = Y + D.Y;
-					const int32 J = NXp >= 0 && NXp < NX && NYp >= 0 && NYp < NY ? Index(NXp, NYp) : INDEX_NONE;
-					if (J != INDEX_NONE && (J == I || Connected(I, J)))
-					{
-						Sum += Level[J];
-						Count += 1.0;
-					}
-					else
-					{
-						++DryNeighbours;
-					}
+					continue;
 				}
-				const double Surface = Sum / Count;
-				const FVector2D P = Center + FVector2D(C.X, C.Y) * (Cell * 0.5);
-				Water.Positions.Add(FVector(P, Surface) - Origin);
-				Water.Normals.Add(FVector::UpVector);
-				Water.Tangents.Emplace(1, 0, 0, 1);
-				Water.UVs[0].Add(P / 200.0);
-				// Opacity follows the depth; corners at a dry edge fade out instead of ending hard.
-				const double DepthAlpha = FMath::Clamp((Surface - Ground[I]) / Depth, 0.0, 1.0);
-				Water.Colors.Emplace(1, 1, 1, DepthAlpha * (DryNeighbours > 0 ? 0.35 : 1.0));
+				int32 Last = First;
+				int32 Count = 1;
+				while (Joined[Last])
+				{
+					Last = (Last + 1) % 4;
+					++Count;
+				}
+				const int32 Next = (Last + 1) % 4;
+				const FVector2D Enter = ShoreCrossing(Points[First], Points[Previous], Samples[First], Samples[Previous]);
+				const FVector2D Exit = ShoreCrossing(Points[Last], Points[Next], Samples[Last], Samples[Next]);
+				const FVector2D ChordCenter = (Enter + Exit) * 0.5;
+				const FVector2D CurveControl = FMath::Lerp(ChordCenter, TileCenter, 0.50);
+				FVector2D WetCenter = FVector2D::ZeroVector;
+				double LevelSum = 0.0, DepthSum = 0.0;
+				for (int32 K = 0; K < Count; ++K)
+				{
+					const int32 Corner = (First + K) % 4;
+					const int32 I = Samples[Corner];
+					WetCenter += Points[Corner];
+					LevelSum += Level[I];
+					DepthSum += Level[I] - Ground[I];
+				}
+				const int32 Center = Water.Positions.Num();
+				const double CenterDepth = DepthSum / Count;
+				AddVertex(FMath::Lerp(WetCenter / Count, ChordCenter, 0.15), LevelSum / Count - CenterDepth * 0.12,
+					FMath::Clamp(0.88 * CenterDepth / Depth, 0.0, 1.0));
+				for (int32 K = 0; K < Count; ++K)
+				{
+					const int32 Corner = (First + K) % 4;
+					AddWetVertex(Points[Corner], Samples[Corner]);
+				}
+				AddShoreVertex(Exit, Samples[Last]);
+				constexpr int32 CurveSegments = 4;
+				for (int32 K = 1; K < CurveSegments; ++K)
+				{
+					const double T = double(K) / CurveSegments;
+					const FVector2D P = FMath::Lerp(FMath::Lerp(Exit, CurveControl, T), FMath::Lerp(CurveControl, Enter, T), T);
+					AddShoreVertex(P, Samples[T < 0.5 ? Last : First]);
+				}
+				AddShoreVertex(Enter, Samples[First]);
+				AddFan(Center, Count + CurveSegments + 1);
 			}
-			for (int32 Corner : {0, 1, 2, 0, 2, 3})
-			{
-				Water.Indices.Add(Base + Corner);
-			}
-			++WetCells;
 		}
 	}
-	UE_LOG(LogC2UMap, Log, TEXT("Storm flood: %d x %d grid of %.0f cm, %d wet cells (%.0f m2) at %.0f cm, %d triangles"),
-		NX, NY, Cell, WetCells, WetCells * Cell * Cell / 10000.0, Depth, Water.Indices.Num() / 3);
+	int32 WetCells = 0;
+	for (const double Z : Level)
+	{
+		WetCells += Z != Dry ? 1 : 0;
+	}
+
+	UE_LOG(LogC2UMap, Log, TEXT("Storm pools: %d x %d grid of %.0f cm, %d core cells and %d shore cells (%.0f m2 nominal), %.0f cm interior depth, %d triangles"),
+		NX, NY, Cell, CoreCells, WetCells - CoreCells, WetCells * Cell * Cell / 10000.0, Depth, Water.Indices.Num() / 3);
 	if (Water.Indices.IsEmpty())
 	{
 		return;
@@ -1429,8 +1697,8 @@ void AC2UMapActor::LoadLights(const FString& JsonPath)
 		Light->SetMobility(EComponentMobility::Movable);
 		Light->SetIntensityUnits(ELightUnits::Lumens);
 		const float Lumens = L->GetNumberField(TEXT("lumens"));
-		Light->SetIntensity(FixturePower(Lumens, FixtureDaylight, LightIntensityScale));
 		Light->SetAttenuationRadius(L->GetNumberField(TEXT("range")));
+		Light->SetIntensity(FixturePower(Lumens, Light->AttenuationRadius, FixtureDaylight, LightIntensityScale));
 		Light->SetCastShadows(L->GetBoolField(TEXT("cast_shadows")));
 		double Temperature = 0.0;
 		if (L->TryGetNumberField(TEXT("temperature"), Temperature) && Temperature > 0.0)
@@ -1451,6 +1719,52 @@ void AC2UMapActor::LoadLights(const FString& JsonPath)
 	}
 }
 
+void AC2UMapActor::PrepareWetReflectionMaterials()
+{
+	// Maps baked before the wet master was selected at import can still use the stock glTF parent.
+	UC2UWetnessSubsystem::UseInWorld(GetWorld());
+	UMaterialInterface* WaxyOpaque = LoadMaster(TEXT("WaxyOpaque"));
+	UMaterialInterface* WaxyTwoSided = LoadMaster(TEXT("WaxyOpaque_TwoSided"));
+	if (!WaxyOpaque || !WaxyTwoSided) { return; }
+	TMap<UMaterialInterface*, UMaterialInstanceDynamic*> Converted;
+	for (UStaticMeshComponent* Mesh : MeshComponents)
+	{
+		if (!Mesh) { continue; }
+		for (int32 Slot = 0; Slot < Mesh->GetNumMaterials(); ++Slot)
+		{
+			UMaterialInterface* Source = Mesh->GetMaterial(Slot);
+			UMaterialInterface* Parent = Source;
+			while (const auto* Instance = Cast<UMaterialInstance>(Parent))
+			{
+				const FName Name = Parent->GetFName();
+				if (Name == TEXT("M_glTFRuntimeTwoSided_Inst")) { break; }
+				Parent = Instance->Parent;
+			}
+			if (!Parent || !Parent->GetOutermost()->GetName().StartsWith(TEXT("/glTFRuntime/"))
+				|| !Source || Source->GetBlendMode() != BLEND_Opaque) { continue; }
+			const FName ParentName = Parent->GetFName();
+			UMaterialInterface* Target = ParentName == TEXT("M_glTFRuntimeTwoSided_Inst") ? WaxyTwoSided
+				: ParentName == TEXT("M_glTFRuntimeBase") ? WaxyOpaque : nullptr;
+			if (!Target) { continue; }
+			UMaterialInstanceDynamic*& Material = Converted.FindOrAdd(Source);
+			if (!Material)
+			{
+				Material = UMaterialInstanceDynamic::Create(Target, this);
+				Material->CopyMaterialUniformParameters(Source);
+				if (const auto* Previous = Cast<UMaterialInstanceDynamic>(Source))
+				{
+					if (const float* Strength = EmissiveStrengths.Find(Previous))
+					{
+						Material->SetScalarParameterValue(EmissiveStrengthParam, *Strength);
+					}
+				}
+				TrackEmissiveMaterial(*Material);
+			}
+			Mesh->SetMaterial(Slot, Material);
+		}
+	}
+}
+
 void AC2UMapActor::SetLightIntensityScale(float Scale)
 {
 	const float ClampedScale = FMath::Max(Scale, 0.f);
@@ -1464,7 +1778,8 @@ void AC2UMapActor::SetLightIntensityScale(float Scale)
 void AC2UMapActor::SetFixtureSunElevation(float ElevationDeg, bool bStormEnabled)
 {
 	SetStormWaterEnabled(bStormEnabled);
-	const float Daylight = FMath::SmoothStep(-4.f, 30.f, ElevationDeg)
+	// Apply the largest gains only once the camera is approaching daylight exposure.
+	const float Daylight = FMath::SmoothStep(0.f, 30.f, ElevationDeg)
 		* (bStormEnabled ? StormFixtureDaylightScale : 1.f);
 	// Compare to the last applied value to accumulate small time steps. Always
 	// apply the endpoints so full daylight and the original night values are exact.
@@ -1477,10 +1792,10 @@ void AC2UMapActor::SetFixtureSunElevation(float ElevationDeg, bool bStormEnabled
 
 	FixtureDaylight = Daylight;
 	UpdateLocalLightIntensities();
-	const float EmissiveGain = FMath::Lerp(1.f, DayEmissiveGain, FixtureDaylight);
 	for (const auto& Emissive : EmissiveStrengths)
 	{
-		Emissive.Key->SetScalarParameterValue(EmissiveStrengthParam, Emissive.Value * EmissiveGain);
+		Emissive.Key->SetScalarParameterValue(EmissiveStrengthParam,
+			FixtureEmissiveStrength(Emissive.Value, FixtureDaylight));
 	}
 }
 
@@ -1490,7 +1805,8 @@ void AC2UMapActor::UpdateLocalLightIntensities()
 	{
 		if (Lights[I] && LightLumens.IsValidIndex(I))
 		{
-			Lights[I]->SetIntensity(FixturePower(LightLumens[I], FixtureDaylight, LightIntensityScale));
+			ULocalLightComponent* Light = Lights[I];
+			Light->SetIntensity(FixturePower(LightLumens[I], Light->AttenuationRadius, FixtureDaylight, LightIntensityScale));
 		}
 	}
 }
@@ -1505,11 +1821,7 @@ void AC2UMapActor::TrackEmissiveMaterial(UMaterialInstanceDynamic& Material)
 		&& FMath::Max3(Factor.R, Factor.G, Factor.B) > 0.f)
 	{
 		EmissiveStrengths.Add(&Material, Strength);
-		const float Gain = FMath::Lerp(1.f, DayEmissiveGain, FixtureDaylight);
-		if (Gain != 1.f)
-		{
-			Material.SetScalarParameterValue(EmissiveStrengthParam, Strength * Gain);
-		}
+		Material.SetScalarParameterValue(EmissiveStrengthParam, FixtureEmissiveStrength(Strength, FixtureDaylight));
 	}
 }
 

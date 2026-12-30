@@ -25,7 +25,7 @@ public:
 		const FVector& HitDirection, double LifeSeconds = 12.0, double InitialAgeSeconds = 0.0);
 
 	void SetReplayPaused(bool bPaused);
-	void SetAgentAppearance(const FString& GltfPath);
+	void SetAgentAppearance(const FString& GltfPath, bool bCachedOnly = false);
 
 	// Once ReplayActor supplies an age, lifetime follows the replay clock.
 	void SetReplayAge(double AgeSeconds);

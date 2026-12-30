@@ -1,14 +1,11 @@
-// The standalone viewer's UI (Slate, asset-free, Chinese): a frosted settings panel on the
-// left while the pointer is out (Tab / M), a status chip, a shortcut card (H) and the
-// playback bar at the bottom.
 #pragma once
 
 #include "CoreMinimal.h"
+#include "C2UReplayTimeline.h"
 #include "Widgets/SCompoundWidget.h"
 
 class AC2UGameMode;
 class AC2UPlayerController;
-template<typename OptionType> class SComboBox;
 
 class SC2UViewerPanel : public SCompoundWidget
 {
@@ -17,15 +14,16 @@ public:
 		SLATE_ARGUMENT(TWeakObjectPtr<AC2UPlayerController>, Controller)
 	SLATE_END_ARGS()
 
-	void Construct(const FArguments& InArgs);
-	virtual void Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime) override;
+	void Construct(const FArguments& Args);
+	virtual void Tick(const FGeometry& Geometry, double Now, float Delta) override;
 
 private:
 	AC2UGameMode* GameMode() const;
-	FReply BrowseDemo();
+	void Draw();
+	void BrowseDemo();
 
 	TWeakObjectPtr<AC2UPlayerController> Controller;
-	TArray<TSharedPtr<FString>> MapOptions;
-	TSharedPtr<SComboBox<TSharedPtr<FString>>> MapPicker;
+	FC2UReplayTimeline Timeline;
 	bool bRequestedMaps = false;
+	bool bBrowseRequested = false;
 };

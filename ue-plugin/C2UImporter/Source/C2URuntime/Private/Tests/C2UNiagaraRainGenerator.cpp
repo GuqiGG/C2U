@@ -226,10 +226,10 @@ bool FC2UNiagaraRainGenerator::RunTest(const FString& Parameters)
 	Rain.Remove(ParticleUpdate, TEXT("Drag"));
 	Rain.Remove(ParticleUpdate, TEXT("ScaleColor"));
 
-	// Heavy rain: ~7500 streaks alive in a 24 x 24 x 18 m box around the camera. Each falls at
+	// Heavy rain: ~22,000 streaks alive in a 44 x 44 x 18 m box around the camera. Each falls at
 	// terminal speed (9.5 m/s, slanted a little by the wind) for 0.9-1.4 s; the material fades it
 	// in and out over its life, so drops never pop.
-	Rain.Float(EmitterUpdate, TEXT("SpawnRate"), TEXT("SpawnRate"), 6500.f);
+	Rain.Float(EmitterUpdate, TEXT("SpawnRate"), TEXT("SpawnRate"), 19000.f);
 	Rain.Float(ParticleSpawn, TEXT("InitializeParticle"), TEXT("Lifetime Min"), 0.9f);
 	Rain.Float(ParticleSpawn, TEXT("InitializeParticle"), TEXT("Lifetime Max"), 1.4f);
 	Rain.Enum(ParticleSpawn, TEXT("InitializeParticle"), TEXT("Sprite Size Mode"), TEXT("Random Non-Uniform"));
@@ -240,9 +240,9 @@ bool FC2UNiagaraRainGenerator::RunTest(const FString& Parameters)
 		// Inputs behind the static switches above appear once the stack has been rebuilt.
 		FNiagaraExternalEditContext Switched(System);
 		FStackEditor After{System, RainEmitter, Switched, *this};
-		After.Vector2(ParticleSpawn, TEXT("InitializeParticle"), TEXT("Sprite Size Min"), FVector2f(1.0f, 45.f));
-		After.Vector2(ParticleSpawn, TEXT("InitializeParticle"), TEXT("Sprite Size Max"), FVector2f(1.7f, 85.f));
-		After.Vector(ParticleSpawn, TEXT("ShapeLocation"), TEXT("Box Size"), FVector3f(2400.f, 2400.f, 1800.f));
+		After.Vector2(ParticleSpawn, TEXT("InitializeParticle"), TEXT("Sprite Size Min"), FVector2f(1.15f, 50.f));
+		After.Vector2(ParticleSpawn, TEXT("InitializeParticle"), TEXT("Sprite Size Max"), FVector2f(2.0f, 95.f));
+		After.Vector(ParticleSpawn, TEXT("ShapeLocation"), TEXT("Box Size"), FVector3f(4400.f, 4400.f, 1800.f));
 		After.Vector(ParticleSpawn, TEXT("AddVelocity"), TEXT("Velocity"), FVector3f(70.f, 28.f, -950.f));
 	}
 
@@ -277,7 +277,7 @@ bool FC2UNiagaraRainGenerator::RunTest(const FString& Parameters)
 	}
 	// GPU simulation: the component follows the camera, the drops stay within ~25 m of it.
 	System->bFixedBounds = true;
-	System->SetFixedBounds(FBox(FVector(-3000.0), FVector(3000.0)));
+	System->SetFixedBounds(FBox(FVector(-3400.0), FVector(3400.0)));
 	for (const FText& Error : Edit.Errors) AddError(Error.ToString());
 
 	System->RequestCompile(true);

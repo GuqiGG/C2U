@@ -69,14 +69,18 @@ public:
 	UC2UAgentModel::FHandTargets GetHandTargets(bool bFirstPerson);
 	void ApplyWeaponAppearance(const FString& WeaponName, const FString& SkinKey);
 	void ReseatWeapons();
-	void ApplyAgentView(UC2UAgentModel* Agent, const FString& Path);
+	void ApplyAgentView(UC2UAgentModel* Agent, const FString& Path, bool bAsyncImport = false);
 	void SetReplayScope(float FieldOfView, bool bHideViewModel);
+	void SetReplayXRayEnabled(bool bEnabled);
+	// Register third-person components created by a new agent model.
+	void RefreshReplayXRay();
 	void ApplyInspect(double Seconds);
 	// LookRate is the time-windowed recorded yaw and pitch rates (degrees/s, UE axes).
 	void ApplyViewAnimation(double InspectAge, double ShotAge, double ReloadAge, double DrawAge,
 		double ViewTravel, double TimeSeconds, const FVector& LocalVelocity, const FVector& LocalAcceleration,
 		double Duck, bool bAirborne, bool bScoped, bool bReloadEmpty = false,
-		TArrayView<const double> PreviousInspects = {}, const FVector2D& LookRate = FVector2D::ZeroVector);
+		TArrayView<const double> PreviousInspects = {}, const FVector2D& LookRate = FVector2D::ZeroVector,
+		double ViewBobPhase = -1.0, double ViewLean = 0.0);
 	void PreviewInspect(double Seconds);
 	double InspectDuration() const;
 	static constexpr double InspectRestartDuration = 0.3;
@@ -112,6 +116,9 @@ public:
 	static constexpr float CrouchEyeCm = 46.f * 2.54f;
 
 private:
+	friend class UC2UAgentImportTask;
+	void RequestPovAssetRefresh();
+
 	enum class ESurface : uint8 { Cloth, Panels, Armor, Rig, Marking, Skin, Lens, Metal, Rubber, Count };
 	enum class EProp : uint8 { None, Sidearm, Compact, Long, Heavy, Blade, Utility };
 
@@ -120,11 +127,14 @@ private:
 	UStaticMeshComponent* CreatePart(EC2UPlayerPart Part, FName Name, UStaticMesh* Mesh, ESurface Surface, const FVector& Size);
 	void MovePart(EC2UPlayerPart Part, const FVector& Center, const FQuat& Rotation, const FVector& Joint);
 	void SetTeam(uint8 Team);
+	void UpdateReplayXRayStencil();
 	void SetProp(EProp Prop);
 	void PoseViewModel(EProp Prop, double Shot, double Reload, double ReloadAgeSeconds,
 		double Scoped, double Breathing);
 	static EProp ClassifyProp(int16 Weapon, const FString& Name);
 	void SetFirstPersonBodyVisible(bool bShow);
+	void FitViewModelToWorld();
+	void UpdateViewModelVisibility();
 	void UpdateFallbackViewArmVisibility();
 	void UpdateFirstPersonRain();
 	void HideFirstPersonRain();
@@ -185,6 +195,7 @@ private:
 	FTransform BaseViewGloves[2];
 	TWeakObjectPtr<UC2UAgentModel> ViewAgent;
 	FString ViewAgentPath;
+	bool bAsyncViewAgentImport = false;
 	TSharedPtr<FC2UFirstPersonPose> NativeViewPose;
 	FRotator RecordedPovRotation = FRotator::ZeroRotator;
 	bool bHasOriginalViewWeapon = false;
@@ -192,6 +203,9 @@ private:
 	bool bHasOriginalViewArms = false;
 	bool bWantsFirstPersonBody = false;
 	bool bShowingFallbackBody = false;
+	bool bReplayXRayEnabled = false;
+	bool bIsLocalViewTarget = false;
+	bool bViewModelBlocked = false;
 	double ViewWalkBlend = 0.0;
 	double ViewAirBlend = -1.0;
 	double ViewScopeBlend = -1.0;

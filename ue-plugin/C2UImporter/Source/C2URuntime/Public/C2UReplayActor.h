@@ -6,6 +6,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "C2UClipSpeedRamp.h"
 #include "Engine/EngineTypes.h"
 #include "GameFramework/Actor.h"
 #include "C2USceneData.h"
@@ -76,6 +77,8 @@ public:
 
 	// Advance an offline capture without rebuilding the effect history on every frame.
 	void AdvanceCaptureTick(double Tick) { AdvancePresentation(Tick, Tick < CurrentTick); }
+	bool BeginCaptureAudio(const FString& Path, double Duration, FString& Error, TOptional<FC2UClipSpeedRamp> SpeedRamp = {}, double OutputDuration = 0.0);
+	bool FinishCaptureAudio(FString& Error);
 	void SetCaptureViewPlayer(AC2UPlayerProxy* Player);
 
 	UFUNCTION(BlueprintCallable, Category = "C2U")
@@ -88,6 +91,7 @@ public:
 	// Returns false if there is no such player.
 	UFUNCTION(BlueprintCallable, Category = "C2U")
 	bool ViewPlayer(int32 Index);
+	void RequestPovRefresh(const AC2UPlayerProxy* Player);
 
 	// Resolves a player POV or death close-up. A free camera has no associated player.
 	int32 GetSpectatorPlayerIndex(const AActor* ViewTarget) const;
@@ -118,6 +122,8 @@ private:
 	struct FMotionSample
 	{
 		double GaitCycles = 0.0; // step cycles accumulated on the ground (see AC2UPlayerProxy::GaitCyclesPerCm)
+		double ViewBobPhase = 0.0;
+		float ViewLean = 0.f;
 		float ViewTravel = 0.f; // speed blend with a replay-time rise and release
 		int32 Landing = INDEX_NONE;
 		int32 AirStart = INDEX_NONE;
@@ -136,12 +142,19 @@ private:
 			return Weapon == Other.Weapon && PaintKit == Other.PaintKit && WearBits == Other.WearBits && Seed == Other.Seed;
 		}
 	};
+	struct FUtilityThrow
+	{
+		int32 Tick;
+		FName Weapon;
+	};
 	struct FPlayerPresentation
 	{
 		TOptional<FWeaponAppearance> AppliedWeapon;
 		TArray<FMotionSample> Motion;
 		TArray<int32> Shots;
 		TArray<int32> KnifeSwings;
+		TArray<FUtilityThrow> UtilityThrows;
+		TArray<TPair<int32, int32>> Plants;
 		TArray<int32> Reloads;
 		TArray<int32> Inspects;
 		TArray<int32> WeaponChanges;
@@ -181,10 +194,11 @@ private:
 	void UpdateSpectatorCamera();
 	void SwitchSpectatorAfterDeath(APlayerController& Controller, int32 Victim, int32 Direction, const FTransform& Eye);
 	void IndexPresentation();
-	void LoadAgentManifest(const FString& Path);
-	void ApplyAgent(int32 Index, const C2U::FPlayerSample& Sample, double GaitCycles, double Tick, double DrawAge, double ReloadAge, bool bReloadInterrupted, FName DrawWeaponSet, const FMotionSample& Motion, bool bPoseFirstPerson);
+	void LoadAgentManifest(const FString& Path, const FString& MapName);
+	void ApplyAgent(int32 Index, const C2U::FPlayerSample& Sample, double GaitCycles, double Tick, double DrawAge, double ReloadAge, bool bReloadInterrupted, FName DrawWeaponSet, const FMotionSample& Motion, bool bPoseFirstPerson, double ThrowAge, FName ThrowWeaponSet);
 	void ClearAgent(int32 Index);
 	void AdvancePresentation(double Tick, bool bSeek);
+	FTransform CaptureAudioListener() const;
 	void PosePlayer(int32 Index, double Tick, bool bBeforeDeath = false, bool bPoseAppearance = true);
 	void RegisterShot(int32 Index, bool bPlayAudio);
 	void IndexReplayAudio();
@@ -222,6 +236,7 @@ private:
 
 	UPROPERTY(Transient)
 	TObjectPtr<AC2UCombatEffects> CombatEffects;
+	bool bCaptureAudioFirstFrame = false;
 
 	TSharedPtr<C2U::FScene> Scene;
 
@@ -237,6 +252,7 @@ private:
 	double CurrentTick = 0.0;
 	bool bPlaying = false;
 	bool bScrubbing = false;
+	TWeakObjectPtr<const AC2UPlayerProxy> PendingPovRefresh;
 	// Memory guard (Tick): runtime model imports leave GBs of uncompressed textures behind,
 	// which the engine's 60 s GC frees too late. See StewardMemory.
 	void StewardMemory();

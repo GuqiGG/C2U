@@ -74,6 +74,8 @@ pub struct AgentManifest {
     pub by_id: BTreeMap<u32, String>,
     pub by_path: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub map_defaults: BTreeMap<String, BTreeMap<u32, String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_glove: BTreeMap<String, String>,
 }
 
@@ -247,6 +249,9 @@ impl<'a> AgentExporter<'a> {
         };
         index.by_id.extend(additions.by_id);
         index.by_path.extend(additions.by_path);
+        for (map, defaults) in additions.map_defaults {
+            index.map_defaults.entry(map).or_default().extend(defaults);
+        }
         index.write_to(&path)?;
         fs::write(stamp, &self.stamp)
     }

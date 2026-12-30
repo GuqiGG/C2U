@@ -301,6 +301,13 @@ FString EventText(const C2U::FEvent& Event, const char* Key)
 	return Value && Value->Kind == C2U::FValue::EKind::Str ? C2U::ToFString(Value->Str) : FString();
 }
 
+bool EventFlag(const C2U::FEvent& Event, const char* Key)
+{
+	const C2U::FValue* Value = Event.Find(Key);
+	return Value && ((Value->Kind == C2U::FValue::EKind::Bool && Value->Bool)
+		|| (Value->Kind == C2U::FValue::EKind::Int && Value->Int > 0));
+}
+
 int32 FindTrack(const C2U::FScene& Scene, uint64 Id, const FString& Name)
 {
 	for (size_t Index = 0; Index < Scene.Players.size(); ++Index)
@@ -393,8 +400,9 @@ C2U::FReplayKillFeed C2U::SampleReplayKillFeed(const FScene& Scene, double Tick,
 		const uint64 AttackerId = EventSteamId(Event, "attacker_steamid");
 		const int32 Victim = FindTrack(Scene, VictimId, Row.Victim);
 		const int32 Attacker = FindTrack(Scene, AttackerId, Row.Attacker);
-		Row.bViewedPlayerInvolved = ViewedPlayer != INDEX_NONE && (ViewedPlayer == Attacker || ViewedPlayer == Victim);
-		const double Lifetime = Row.bViewedPlayerInvolved ? ViewedPlayerKillLifetime : KillLifetime;
+		Row.bViewedVictim = ViewedPlayer != INDEX_NONE && ViewedPlayer == Victim;
+		Row.bViewedKiller = ViewedPlayer != INDEX_NONE && ViewedPlayer == Attacker && !Row.bViewedVictim;
+		const double Lifetime = Row.bViewedKiller || Row.bViewedVictim ? ViewedPlayerKillLifetime : KillLifetime;
 		if (Age >= Lifetime)
 		{
 			continue;
@@ -412,10 +420,23 @@ C2U::FReplayKillFeed C2U::SampleReplayKillFeed(const FScene& Scene, double Tick,
 		{
 			Row.Attacker.Reset();
 		}
+		else if (!Row.Attacker.IsEmpty())
+		{
+			Row.Assister = EventText(Event, "assister_name");
+			const int32 Assister = FindTrack(Scene, EventSteamId(Event, "assister_steamid"), Row.Assister);
+			ResolveParticipant(Scene, Assister, Event.Tick, Row.Assister, Row.AssisterTeam);
+		}
 		Row.WeaponIcon = KillWeaponIcon(Event);
-		const FValue* Headshot = Event.Find("headshot");
-		Row.bHeadshot = Headshot && ((Headshot->Kind == FValue::EKind::Bool && Headshot->Bool)
-			|| (Headshot->Kind == FValue::EKind::Int && Headshot->Int == 1));
+		Row.bHeadshot = EventFlag(Event, "headshot");
+		Row.bFlashAssist = EventFlag(Event, "assistedflash");
+		Row.bAttackerBlind = EventFlag(Event, "attackerblind");
+		Row.bAttackerInAir = EventFlag(Event, "attackerinair");
+		Row.bNoScope = EventFlag(Event, "noscope");
+		Row.bThroughSmoke = EventFlag(Event, "thrusmoke");
+		Row.bPenetrated = EventFlag(Event, "penetrated");
+		Row.bRevenge = EventFlag(Event, "revenge");
+		Row.bDominated = EventFlag(Event, "dominated");
+		Row.AgeSeconds = Age;
 		Row.Opacity = static_cast<float>(FMath::Clamp((Lifetime - Age) / KillFadeTime, 0.0, 1.0));
 		Rows.Add(MoveTemp(Row));
 	}
@@ -424,8 +445,13 @@ C2U::FReplayKillFeed C2U::SampleReplayKillFeed(const FScene& Scene, double Tick,
 
 FString C2U::LoadLocalHudImages()
 {
-	const FString Headshot = LoadReplayVisualAsset(TEXT("panorama/images/hud/deathnotice/icon_headshot.svg"),
-		TEXT("panorama/images/hud/scope/*,panorama/images/hud/deathnotice/icon_headshot.vsvg_c,panorama/images/hud/deathnotice/icon_suicide.vsvg_c,panorama/images/icons/equipment/*"));
+	// Check a modifier absent from the older cache to bring existing installs forward.
+	const FString DeathNotice = LoadReplayVisualAsset(TEXT("panorama/images/hud/deathnotice/inairkill.svg"),
+		TEXT("panorama/images/hud/scope/*,panorama/images/hud/deathnotice/*,panorama/images/icons/equipment/*"));
+	const FString Headshot = DeathNotice.IsEmpty()
+		? LoadReplayVisualAsset(TEXT("panorama/images/hud/deathnotice/icon_headshot.svg"),
+			TEXT("panorama/images/hud/deathnotice/icon_headshot.vsvg_c,panorama/images/hud/deathnotice/icon_suicide.vsvg_c,panorama/images/icons/equipment/*"))
+		: DeathNotice;
 	const FString Scope = LoadReplayVisualAsset(TEXT("panorama/images/hud/scope/scope_circle_png.png"),
 		TEXT("panorama/images/hud/scope/*"));
 	const FString& Reference = Headshot.IsEmpty() ? Scope : Headshot;

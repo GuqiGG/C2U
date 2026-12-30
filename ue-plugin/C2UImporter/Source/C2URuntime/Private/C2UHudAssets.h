@@ -45,14 +45,26 @@ namespace C2U
 	struct FReplayKill
 	{
 		FString Attacker;
+		FString Assister;
 		FString Victim;
 		FString WeaponIcon;
 		uint8 AttackerTeam = 0;
+		uint8 AssisterTeam = 0;
 		uint8 VictimTeam = 0;
+		double AgeSeconds = 0.0;
 		float Opacity = 1.f;
 		bool bHeadshot = false;
 		bool bSuicide = false;
-		bool bViewedPlayerInvolved = false;
+		bool bViewedKiller = false;
+		bool bViewedVictim = false;
+		bool bFlashAssist = false;
+		bool bAttackerBlind = false;
+		bool bAttackerInAir = false;
+		bool bNoScope = false;
+		bool bThroughSmoke = false;
+		bool bPenetrated = false;
+		bool bRevenge = false;
+		bool bDominated = false;
 	};
 
 	using FReplayKillFeed = TArray<FReplayKill, TInlineAllocator<5>>;

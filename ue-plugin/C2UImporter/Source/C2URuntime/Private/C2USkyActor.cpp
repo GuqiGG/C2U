@@ -1,4 +1,4 @@
-﻿#include "C2USkyActor.h"
+#include "C2USkyActor.h"
 
 #include "C2UStormRain.h"
 #include "C2USolar.h"
@@ -221,9 +221,16 @@ void AC2USkyActor::UpdateSky()
 
 	Sun->SetWorldRotation(LightRotation(SunPos.ElevationDeg, SunPos.AzimuthDeg));
 	const float Daylight = FMath::SmoothStep(-6.f, 8.f, SunElevationDeg);
+	const float SkyDaylight = FMath::SmoothStep(-16.f, 1.f, SunElevationDeg);
+	const float SkyBrightness = FMath::Lerp(0.06f, 1.f, SkyDaylight);
+	Atmosphere->SetSkyAndAerialPerspectiveLuminanceFactor(FLinearColor(SkyBrightness, SkyBrightness, SkyBrightness));
+	// Keep visible twilight in the atmosphere while limiting the diffuse fill and reflections
+	// from that capture under the night exposure range.
+	const float SkyLightDaylight = FMath::SmoothStep(-8.f, 8.f, SunElevationDeg);
+	SkyLight->SetIntensity(FMath::Lerp(0.05f, 1.f, SkyLightDaylight));
 	const float StormNight = bStormEnabled ? 1.f - Daylight : 0.f;
 	// Reuse the night light as broad sky fill when clouds hide the moon and sun.
-	const float StormFillLux = 0.7f * StormNight;
+	const float StormFillLux = 0.12f * StormNight;
 	const bool bStormFill = StormFillLux > UE_SMALL_NUMBER;
 	const double NightLightElevation = bStormFill ? FMath::Max(MoonPos.ElevationDeg, 30.0) : MoonPos.ElevationDeg;
 	Moon->SetWorldRotation(LightRotation(NightLightElevation, MoonPos.AzimuthDeg));
@@ -311,6 +318,13 @@ void AC2USkyActor::UpdateSky()
 
 	// --- Exposure: physical units, adapts between bright day and moonlit night ---
 	FPostProcessSettings& PP = PostProcess->Settings;
+	// Short world-space radius for the SSAO path when Lumen is disabled.
+	PP.bOverride_AmbientOcclusionIntensity = true;
+	PP.AmbientOcclusionIntensity = 0.8f;
+	PP.bOverride_AmbientOcclusionRadius = true;
+	PP.AmbientOcclusionRadius = 38.f;
+	PP.bOverride_AmbientOcclusionRadiusInWS = true;
+	PP.AmbientOcclusionRadiusInWS = true;
 	PP.bOverride_AutoExposureMethod = true;
 	PP.AutoExposureMethod = EAutoExposureMethod::AEM_Histogram;
 	// Keep daylight rain visibly darker after adaptation. A storm night must read as night:
@@ -320,15 +334,16 @@ void AC2USkyActor::UpdateSky()
 	const FVector2D NightRange = bStormEnabled ? StormNightExposureEV100 : NightExposureEV100;
 	const float DayShift = 1.15f * StormDaylight;
 	PP.bOverride_AutoExposureMinBrightness = true;
-	// NightLift lowers the floor (the camera may brighten further) and a little of the ceiling.
-	const float Lift = FMath::Clamp(NightLift, 0.f, 1.f);
-	const float NightMin = NightRange.X - 3.5f * Lift;
-	const float NightMax = FMath::Max(NightRange.Y - 1.5f * Lift, NightMin + 1.f);
+	// Keep automatic adaptation around its established night range, and expose a direct EV adjustment.
+	constexpr float ReferenceNightLift = 0.5f;
+	const float NightMin = NightRange.X;
+	const float NightMax = FMath::Max(NightRange.Y, NightMin + 1.f);
+	const float NightBias = (FMath::Clamp(NightLift, 0.f, 1.f) - ReferenceNightLift) * 4.f * (1.f - Daylight);
 	PP.AutoExposureMinBrightness = FMath::Lerp(NightMin, DayExposureEV100.X - DayShift, Daylight);
 	PP.bOverride_AutoExposureMaxBrightness = true;
 	PP.AutoExposureMaxBrightness = FMath::Lerp(NightMax, DayExposureEV100.Y - DayShift, Daylight);
 	PP.bOverride_AutoExposureBias = true;
-	PP.AutoExposureBias = ExposureCompensation - 0.55f * StormDaylight;
+	PP.AutoExposureBias = ExposureCompensation - 0.55f * StormDaylight + NightBias;
 	PP.bOverride_AutoExposureSpeedUp = true;
 	PP.AutoExposureSpeedUp = 2.f;
 	PP.bOverride_AutoExposureSpeedDown = true;
@@ -352,6 +367,41 @@ void AC2USkyActor::UpdateSky()
 	{
 		SkyLight->RecaptureSky(); // processed at the end of the next world tick
 	}
+}
+
+void AC2USkyActor::SetRecordedMotionBlurScale(float Scale)
+{
+	FPostProcessSettings& PP = PostProcess->Settings;
+	// Keep a 30 fps reference shutter, then increase strength with the export rate.
+	PP.bOverride_MotionBlurTargetFPS = true;
+	PP.MotionBlurTargetFPS = 30;
+	PP.bOverride_MotionBlurAmount = true;
+	PP.MotionBlurAmount = 0.5f * Scale;
+	PP.bOverride_MotionBlurMax = true;
+	PP.MotionBlurMax = 5.f * Scale;
+}
+
+void AC2USkyActor::SetClipExposureFilter(float Stops)
+{
+	FPostProcessSettings& PP = PostProcess->Settings;
+	// Multiply scene color before tone mapping without changing eye adaptation.
+	const float Gain = FMath::Exp2(Stops);
+	PP.bOverride_ColorGain = Stops > 0.f;
+	PP.ColorGain = FVector4(Gain, Gain, Gain, 1.0);
+}
+
+void AC2USkyActor::SetWetReflectionQuality(bool bEnabled)
+{
+	FPostProcessSettings& PP = PostProcess->Settings;
+	PP.bOverride_ReflectionMethod = bEnabled;
+	PP.ReflectionMethod = EReflectionMethod::Lumen;
+	PP.bOverride_LumenReflectionQuality = bEnabled;
+	PP.LumenReflectionQuality = 2.0f;
+	// Trace reflected geometry beyond the current view instead of accepting screen-space hits.
+	PP.bOverride_LumenReflectionsScreenTraces = bEnabled && IsRayTracingEnabled();
+	PP.LumenReflectionsScreenTraces = false;
+	PP.bOverride_LumenRayLightingMode = bEnabled;
+	PP.LumenRayLightingMode = ELumenRayLightingModeOverride::HitLightingForReflections;
 }
 
 void AC2USkyActor::SetNightLift(float Lift)

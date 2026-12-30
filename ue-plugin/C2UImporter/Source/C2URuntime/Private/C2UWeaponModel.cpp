@@ -1,9 +1,9 @@
 #include "C2UWeaponModel.h"
 #include "C2UTextureCompression.h"
-#include "Misc/ScopeExit.h"
 #include "C2UWeaponImportTask.h"
 #include "C2UReplaySmoke.h"
 
+#include "Async/Async.h"
 #include "Components/PoseableMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -18,6 +18,7 @@
 #include "Misc/CoreDelegates.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeLock.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -177,12 +178,12 @@ struct FWeaponMeshNode
 // The weapon model's root bone; the arms animation moves it with its "wpn" bone.
 const TCHAR* const WeaponBoneName = TEXT("weapon");
 
-bool CollectMeshNodes(UglTFRuntimeAsset& Asset, int32 NodeIndex, const FTransform& Parent,
+bool CollectMeshNodes(FglTFRuntimeParser& Parser, int32 NodeIndex, const FTransform& Parent,
 	TSet<int32>& Visited, TArray<FWeaponMeshNode>& MeshNodes, int32 Depth, TOptional<FTransform>& OutHandGrip,
 	FString& OutRigName)
 {
 	FglTFRuntimeNode Node;
-	if (Depth > 64 || Visited.Contains(NodeIndex) || !Asset.GetNode(NodeIndex, Node) || !Node.Transform.IsValid())
+	if (Depth > 64 || Visited.Contains(NodeIndex) || !Parser.LoadNode(NodeIndex, Node) || !Node.Transform.IsValid())
 	{
 		return false;
 	}
@@ -196,14 +197,14 @@ bool CollectMeshNodes(UglTFRuntimeAsset& Asset, int32 NodeIndex, const FTransfor
 	{
 		OutHandGrip = Transform;
 		FglTFRuntimeNode Rig;
-		if (Node.ParentIndex != INDEX_NONE && Asset.GetNode(Node.ParentIndex, Rig))
+		if (Node.ParentIndex != INDEX_NONE && Parser.LoadNode(Node.ParentIndex, Rig))
 		{
 			OutRigName = Rig.Name;
 		}
 	}
 	for (int32 Child : Node.ChildrenIndices)
 	{
-		if (!CollectMeshNodes(Asset, Child, Transform, Visited, MeshNodes, Depth + 1, OutHandGrip, OutRigName))
+		if (!CollectMeshNodes(Parser, Child, Transform, Visited, MeshNodes, Depth + 1, OutHandGrip, OutRigName))
 		{
 			return false;
 		}
@@ -259,17 +260,25 @@ struct FFloatAccessor
 	}
 };
 
+constexpr int32 BottleTransmissionSize = 512;
+
+struct FBottleTransmission
+{
+	int32 TextureIndex;
+	TArray<FColor> Pixels;
+};
+
 // The liquid material is the original bottle shell. Its custom Source shader paints the
 // fill line on that shell rather than providing a second glTF liquid primitive. Project the
 // rest-pose fill height into its original UV islands and modulate with the Source liquid mask.
-UTexture2D* MakeBottleTransmission(FglTFRuntimeParser& Parser, int32 MaterialIndex, const FSourceLiquid& Liquid,
+TArray<FColor> MakeBottleTransmission(FglTFRuntimeParser& Parser, int32 MaterialIndex, const FSourceLiquid& Liquid,
 	const FImage& Mask)
 {
-	constexpr int32 Resolution = 512;
+	constexpr int32 Resolution = BottleTransmissionSize;
 	const TArray<TSharedPtr<FJsonValue>>* Meshes = nullptr;
 	if (!Parser.GetJsonRoot()->TryGetArrayField(TEXT("meshes"), Meshes) || Mask.SizeX <= 0 || Mask.SizeY <= 0)
 	{
-		return nullptr;
+		return {};
 	}
 	TArray<FColor> Pixels;
 	Pixels.Init(FColor::White, Resolution * Resolution);
@@ -388,22 +397,12 @@ UTexture2D* MakeBottleTransmission(FglTFRuntimeParser& Parser, int32 MaterialInd
 	}
 	if (!bPainted)
 	{
-		return nullptr;
+		Pixels.Reset();
 	}
-	const TConstArrayView64<uint8> Bytes(reinterpret_cast<const uint8*>(Pixels.GetData()), Pixels.Num() * sizeof(FColor));
-	UTexture2D* Texture = UTexture2D::CreateTransient(Resolution, Resolution, PF_B8G8R8A8, NAME_None, Bytes);
-	if (Texture)
-	{
-		Texture->SRGB = false;
-		Texture->AddressX = TA_Clamp;
-		Texture->AddressY = TA_Clamp;
-		Texture->UpdateResource();
-	}
-	return Texture;
+	return Pixels;
 }
 
-void ApplyBottleMaterials(FglTFRuntimeParser& Parser, FglTFRuntimeMaterialsConfig& Config,
-	TArray<TStrongObjectPtr<UTexture2D>>& Textures)
+void PrepareBottleMaterials(FglTFRuntimeParser& Parser, TArray<FBottleTransmission>& Textures)
 {
 	const TSharedPtr<FJsonObject> Root = Parser.GetJsonRoot();
 	const TArray<TSharedPtr<FJsonValue>>* Materials = nullptr;
@@ -452,18 +451,29 @@ void ApplyBottleMaterials(FglTFRuntimeParser& Parser, FglTFRuntimeMaterialsConfi
 			ReadFactor(TEXT("g_flLiquidRoughness"), Liquid.Roughness);
 		}
 		TSharedRef<FJsonObject> Transmission = MakeShared<FJsonObject>();
-		const FString MaskPath = C2U::LoadReplayVisualAsset(
-			TEXT("weapons/models/grenade/molotov/materials/molotov_liquid_mask_tga_c1335fba.png"),
-			TEXT("weapons/models/grenade/molotov/materials/molotov_liquid_mask_tga_c1335fba.vtex_c"));
-		FImage Mask;
-		UTexture2D* MaskTexture = !MaskPath.IsEmpty() && FImageUtils::LoadImage(*MaskPath, Mask)
-			? MakeBottleTransmission(Parser, Index, Liquid, Mask) : nullptr;
-		if (MaskTexture)
+		FString MaskPath;
 		{
-			Textures.Emplace(MaskTexture);
+			// Different cached variants can ask the local exporter for the same mask.
+			static FCriticalSection MaskExportLock;
+			FScopeLock Lock(&MaskExportLock);
+			MaskPath = C2U::LoadReplayVisualAsset(
+				TEXT("weapons/models/grenade/molotov/materials/molotov_liquid_mask_tga_c1335fba.png"),
+				TEXT("weapons/models/grenade/molotov/materials/molotov_liquid_mask_tga_c1335fba.vtex_c"));
+		}
+		FImage Mask;
+		TArray64<uint8> MaskBytes;
+		TArray<FColor> Pixels;
+		if (!MaskPath.IsEmpty() && FFileHelper::LoadFileToArray(MaskBytes, *MaskPath)
+			&& FImageUtils::DecompressImage(MaskBytes.GetData(), MaskBytes.Num(), Mask))
+		{
+			Pixels = MakeBottleTransmission(Parser, Index, Liquid, Mask);
+		}
+		const bool bHasMask = !Pixels.IsEmpty();
+		if (bHasMask)
+		{
 			const TArray<TSharedPtr<FJsonValue>>* GltfTextures = nullptr;
 			const int32 TextureIndex = (Root->TryGetArrayField(TEXT("textures"), GltfTextures) ? GltfTextures->Num() : 0) + Index;
-			Config.TexturesOverrideMap.Add(TextureIndex, MaskTexture);
+			Textures.Add({TextureIndex, MoveTemp(Pixels)});
 			TSharedRef<FJsonObject> TextureInfo = MakeShared<FJsonObject>();
 			TextureInfo->SetNumberField(TEXT("index"), TextureIndex);
 			Transmission->SetObjectField(TEXT("transmissionTexture"), TextureInfo);
@@ -479,7 +489,7 @@ void ApplyBottleMaterials(FglTFRuntimeParser& Parser, FglTFRuntimeMaterialsConfi
 		(*Pbr)->SetNumberField(TEXT("metallicFactor"), 0.0);
 		(*Pbr)->SetNumberField(TEXT("roughnessFactor"), Liquid.Roughness);
 		UE_LOG(LogC2UWeaponModel, Log, TEXT("Source 2 Molotov glass/liquid: fill %.3f, roughness %.3f, mask %s"),
-			Liquid.FillHeight, Liquid.Roughness, MaskTexture ? TEXT("loaded") : TEXT("unavailable; uniform transmission"));
+			Liquid.FillHeight, Liquid.Roughness, bHasMask ? TEXT("loaded") : TEXT("unavailable; uniform transmission"));
 	}
 }
 
@@ -496,30 +506,22 @@ struct FAsyncWeaponImport
 	FCachedWeaponMeshes Result;
 	FglTFRuntimeStaticMeshConfig StaticConfig;
 	FglTFRuntimeSkeletalMeshConfig SkeletalConfig;
+	TArray<FBottleTransmission> PreparedBottleTextures;
 	TArray<TStrongObjectPtr<UTexture2D>> BottleTextures;
 	TArray<TWeakObjectPtr<UC2UWeaponModel>> Waiters;
 };
 
 namespace
 {
-bool PrepareWeaponImport(const FString& Path, TStrongObjectPtr<UglTFRuntimeAsset>& Asset, FAsyncWeaponImport& Out)
+bool PrepareWeaponImport(FglTFRuntimeParser& Parser, FAsyncWeaponImport& Out)
 {
-	TOptional<FTransform>& OutHandGrip = Out.Result.HandGrip;
-	FString& OutRigName = Out.Result.RigName;
-	FglTFRuntimeConfig LoaderConfig; // Default conversion brings glTF Y-up metres into UE Z-up centimetres.
-	Asset.Reset(UglTFRuntimeFunctionLibrary::glTFLoadAssetFromFilename(Path, false, LoaderConfig));
-	if (!Asset.IsValid())
-	{
-		return false;
-	}
-
-	const TArray<FglTFRuntimeScene> Scenes = Asset->GetScenes();
-	if (Scenes.IsEmpty())
+	TArray<FglTFRuntimeScene> Scenes;
+	if (!Parser.LoadScenes(Scenes))
 	{
 		return false;
 	}
 	int32 SceneIndex = 0;
-	Asset->GetParser()->GetJsonRoot()->TryGetNumberField(TEXT("scene"), SceneIndex);
+	Parser.GetJsonRoot()->TryGetNumberField(TEXT("scene"), SceneIndex);
 	if (!Scenes.IsValidIndex(SceneIndex))
 	{
 		return false;
@@ -529,7 +531,7 @@ bool PrepareWeaponImport(const FString& Path, TStrongObjectPtr<UglTFRuntimeAsset
 	TArray<FWeaponMeshNode> MeshNodes;
 	for (int32 RootIndex : Scenes[SceneIndex].RootNodesIndices)
 	{
-		if (!CollectMeshNodes(*Asset.Get(), RootIndex, WeaponSourceToAnchor, Visited, MeshNodes, 0, OutHandGrip, OutRigName))
+		if (!CollectMeshNodes(Parser, RootIndex, WeaponSourceToAnchor, Visited, MeshNodes, 0, Out.Result.HandGrip, Out.Result.RigName))
 		{
 			return false;
 		}
@@ -541,14 +543,6 @@ bool PrepareWeaponImport(const FString& Path, TStrongObjectPtr<UglTFRuntimeAsset
 		NodeNames.Add(FName(*Entry.Node.Name));
 	}
 
-	// Skin composites reach 4096. They are block-compressed after the import
-	// (C2U::CompressMeshTextures), so the first-person close-up keeps the full resolution.
-	Out.StaticConfig.MaterialsConfig.ImagesConfig.MaxWidth = 4096;
-	Out.StaticConfig.MaterialsConfig.ImagesConfig.MaxHeight = 4096;
-	ApplyBottleMaterials(*Asset->GetParser(), Out.StaticConfig.MaterialsConfig, Out.BottleTextures);
-	Out.SkeletalConfig.MaterialsConfig = Out.StaticConfig.MaterialsConfig;
-	// glTFRuntime's skeletal mesh cache is keyed by mesh index alone. Keep distinct skins separate.
-	Out.SkeletalConfig.CacheMode = EglTFRuntimeCacheMode::None;
 	for (const FWeaponMeshNode& Entry : MeshNodes)
 	{
 		FString BodyName = Entry.Node.Name;
@@ -558,18 +552,53 @@ bool PrepareWeaponImport(const FString& Path, TStrongObjectPtr<UglTFRuntimeAsset
 		}
 		Out.Nodes.Add(Entry);
 	}
-	return !Out.Nodes.IsEmpty();
+	if (Out.Nodes.IsEmpty())
+	{
+		return false;
+	}
+	PrepareBottleMaterials(Parser, Out.PreparedBottleTextures);
+	return true;
+}
+
+void ConfigureWeaponImport(FAsyncWeaponImport& Import)
+{
+	// CompressMeshTextures keeps the full 4096 resolution of skin composites.
+	auto& Materials = Import.StaticConfig.MaterialsConfig;
+	Materials.ImagesConfig.MaxWidth = 4096;
+	Materials.ImagesConfig.MaxHeight = 4096;
+	Materials.bLoadMipMaps = true;
+	for (const FBottleTransmission& Bottle : Import.PreparedBottleTextures)
+	{
+		const TConstArrayView64<uint8> Bytes(reinterpret_cast<const uint8*>(Bottle.Pixels.GetData()),
+			Bottle.Pixels.Num() * sizeof(FColor));
+		UTexture2D* Texture = UTexture2D::CreateTransient(BottleTransmissionSize, BottleTransmissionSize, PF_B8G8R8A8, NAME_None, Bytes);
+		if (Texture)
+		{
+			Texture->SRGB = false;
+			Texture->AddressX = TA_Clamp;
+			Texture->AddressY = TA_Clamp;
+			Texture->UpdateResource();
+			Import.BottleTextures.Emplace(Texture);
+			Materials.TexturesOverrideMap.Add(Bottle.TextureIndex, Texture);
+		}
+	}
+	Import.PreparedBottleTextures.Reset();
+	Import.SkeletalConfig.MaterialsConfig = Materials;
+	// glTFRuntime's skeletal mesh cache is keyed by mesh index alone. Keep distinct skins separate.
+	Import.SkeletalConfig.CacheMode = EglTFRuntimeCacheMode::None;
 }
 
 bool ImportMeshes(const FString& Path, TArray<FWeaponMesh>& OutMeshes, TOptional<FTransform>& OutHandGrip,
 	FString& OutRigName)
 {
-	TStrongObjectPtr<UglTFRuntimeAsset> Asset;
+	const FglTFRuntimeConfig Config;
+	TStrongObjectPtr<UglTFRuntimeAsset> Asset(UglTFRuntimeFunctionLibrary::glTFLoadAssetFromFilename(Path, false, Config));
 	FAsyncWeaponImport Import;
-	if (!PrepareWeaponImport(Path, Asset, Import))
+	if (!Asset || !PrepareWeaponImport(*Asset->GetParser(), Import))
 	{
 		return false;
 	}
+	ConfigureWeaponImport(Import);
 	for (const FWeaponMeshNode& Entry : Import.Nodes)
 	{
 		const FglTFRuntimeNode& Node = Entry.Node;
@@ -595,12 +624,17 @@ TWeaponAssetCache<FString, FCachedWeaponMeshes, 128>& WeaponMeshCache()
 	return Cache;
 }
 
-TMap<FString, TStrongObjectPtr<UC2UWeaponImportTask>>& PendingWeaponImports()
+using FWeaponFileVersion = TPair<FString, FDateTime>;
+
+TMap<FWeaponFileVersion, TStrongObjectPtr<UC2UWeaponImportTask>>& PendingWeaponImports()
 {
-	static TMap<FString, TStrongObjectPtr<UC2UWeaponImportTask>> Pending;
+	static TMap<FWeaponFileVersion, TStrongObjectPtr<UC2UWeaponImportTask>> Pending;
 	return Pending;
 }
 
+TArray<FWeaponFileVersion> GQueuedWeaponImports;
+int32 GActiveWeaponImports = 0;
+constexpr int32 MaxActiveWeaponImports = 2;
 bool GAsyncWeaponImports = false;
 
 enum class EInspectJoint : uint8
@@ -681,25 +715,16 @@ struct FInspectTracks
 	}
 };
 
-bool ReadInspectTracks(const FString& Path, FInspectTracks& OutTracks, bool bFirstPerson = false)
+bool ReadInspectTracks(UglTFRuntimeAsset& Asset, FInspectTracks& OutTracks, bool bFirstPerson = false)
 {
-	const double PerfStart = FPlatformTime::Seconds();
-	ON_SCOPE_EXIT { UE_LOG(LogTemp, Verbose, TEXT("[perf] %s %.0f ms %s"), TEXT("read first-person clip"), (FPlatformTime::Seconds() - PerfStart) * 1000.0, *FPaths::GetCleanFilename(Path)); };
-	FglTFRuntimeConfig Config;
-	TStrongObjectPtr<UglTFRuntimeAsset> Asset(UglTFRuntimeFunctionLibrary::glTFLoadAssetFromFilename(Path, false, Config));
-	if (!Asset)
-	{
-		return false;
-	}
-
 	FglTFRuntimeNode Root;
-	if (!Asset->GetNodeByName(TEXT("viewmodel"), Root))
+	if (!Asset.GetNodeByName(TEXT("viewmodel"), Root))
 	{
 		return false;
 	}
 	const auto ReadNode = [&](const FglTFRuntimeNode& Node)
 	{
-		TStrongObjectPtr<UglTFRuntimeAnimationCurve> Curve(Asset->LoadNodeAnimationCurve(Node.Index));
+		TStrongObjectPtr<UglTFRuntimeAnimationCurve> Curve(Asset.LoadNodeAnimationCurve(Node.Index));
 		if (Curve && Curve->glTFCurveAnimationIndex == 0)
 		{
 			OutTracks.Duration = FMath::Max(OutTracks.Duration, Curve->glTFCurveAnimationDuration);
@@ -715,7 +740,7 @@ bool ReadInspectTracks(const FString& Path, FInspectTracks& OutTracks, bool bFir
 	for (int32 Index = 0; Index < JointCount; ++Index)
 	{
 		FglTFRuntimeNode Node;
-		if (!Asset->GetNodeByName(InspectJointNames[Index], Node))
+		if (!Asset.GetNodeByName(InspectJointNames[Index], Node))
 		{
 			continue;
 		}
@@ -725,7 +750,7 @@ bool ReadInspectTracks(const FString& Path, FInspectTracks& OutTracks, bool bFir
 		while (Node.Index != Root.Index && Chain.Num() < 64 && Node.ParentIndex != INDEX_NONE)
 		{
 			Chain.Add(Node);
-			if (!Asset->GetNode(Node.ParentIndex, Node))
+			if (!Asset.GetNode(Node.ParentIndex, Node))
 			{
 				break;
 			}
@@ -750,7 +775,7 @@ bool ReadInspectTracks(const FString& Path, FInspectTracks& OutTracks, bool bFir
 		return false;
 	}
 
-	const TArray<FglTFRuntimeNode> Nodes = Asset->GetNodes();
+	const TArray<FglTFRuntimeNode> Nodes = Asset.GetNodes();
 	for (const FglTFRuntimeNode& Node : Nodes)
 	{
 		if (bFirstPerson && Node.Name.StartsWith(TEXT("finger_")))
@@ -792,6 +817,13 @@ bool ReadInspectTracks(const FString& Path, FInspectTracks& OutTracks, bool bFir
 	return true;
 }
 
+bool ReadInspectTracks(const FString& Path, FInspectTracks& OutTracks, bool bFirstPerson = false)
+{
+	const FglTFRuntimeConfig Config;
+	TStrongObjectPtr<UglTFRuntimeAsset> Asset(UglTFRuntimeFunctionLibrary::glTFLoadAssetFromFilename(Path, false, Config));
+	return Asset && ReadInspectTracks(*Asset.Get(), OutTracks, bFirstPerson);
+}
+
 // Apply the joint's change in orientation in anchor axes and move by the change in position.
 FTransform InspectDelta(const FTransform& Sample, const FTransform& Idle)
 {
@@ -807,12 +839,14 @@ struct FC2UFirstPersonClip
 
 namespace
 {
-struct FCachedFirstPersonClip
+template <typename AssetType>
+struct FCachedAnimation
 {
 	FDateTime Timestamp;
-	// Strong only in this small warm cache or in components actively using the clip.
-	TSharedPtr<const FC2UFirstPersonClip> Clip;
+	TSharedPtr<const AssetType> Asset;
 };
+
+using FCachedFirstPersonClip = FCachedAnimation<FC2UFirstPersonClip>;
 
 TWeaponAssetCache<FString, FCachedFirstPersonClip, 16>& WarmFirstPersonClips()
 {
@@ -821,22 +855,108 @@ TWeaponAssetCache<FString, FCachedFirstPersonClip, 16>& WarmFirstPersonClips()
 		FCoreDelegates::OnEnginePreExit.AddStatic(&UC2UWeaponModel::ReleaseWarmAnimationCache);
 	return Cache;
 }
+
+uint64 GAnimationCacheGeneration = 0;
+
+// The parser owns the warmed buffer bytes. The worker hands it to the game thread
+// before any UObjects or animation curves are constructed.
+TSharedPtr<FglTFRuntimeParser> ReadAnimationFile(const FString& Path)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(C2U_ReadWeaponAnimationFile);
+	const FglTFRuntimeConfig Config;
+	TSharedPtr<FglTFRuntimeParser> Parser = FglTFRuntimeParser::FromFilename(Path, Config);
+	const TArray<TSharedPtr<FJsonValue>>* Buffers = nullptr;
+	if (Parser && Parser->GetJsonRoot()->TryGetArrayField(TEXT("buffers"), Buffers))
+	{
+		for (int32 Index = 0; Index < Buffers->Num(); ++Index)
+		{
+			FglTFRuntimeBlob Buffer;
+			if (!Parser->GetBuffer(Index, Buffer))
+			{
+				return nullptr;
+			}
+		}
+	}
+	return Parser;
+}
+
+template <typename AssetType, int32 Limit>
+void RequestAnimation(const FWeaponFileVersion& Version,
+	TWeaponAssetCache<FString, FCachedAnimation<AssetType>, Limit>& Cache,
+	TSharedPtr<const AssetType> (*Build)(UglTFRuntimeAsset&),
+	TFunction<void(TSharedPtr<const AssetType>, bool)> Complete)
+{
+	using FCompletion = TFunction<void(TSharedPtr<const AssetType>, bool)>;
+	using FRequest = TPair<uint64, FWeaponFileVersion>;
+	static TMap<FRequest, TArray<FCompletion>> Pending;
+	const FRequest Request(GAnimationCacheGeneration, Version);
+	TArray<FCompletion>& Waiters = Pending.FindOrAdd(Request);
+	Waiters.Add(MoveTemp(Complete));
+	if (Waiters.Num() > 1)
+	{
+		return;
+	}
+
+	Async(EAsyncExecution::ThreadPool, [Request, &Cache, Build]
+	{
+		TSharedPtr<FglTFRuntimeParser> Parser = ReadAnimationFile(Request.Value.Key);
+		AsyncTask(ENamedThreads::GameThread, [Request, &Cache, Build, Parser = MoveTemp(Parser)]
+		{
+			TArray<FCompletion> Finished;
+			Pending.RemoveAndCopyValue(Request, Finished);
+			const FString& Path = Request.Value.Key;
+			const FDateTime& Timestamp = Request.Value.Value;
+			const bool bCurrent = Request.Key == GAnimationCacheGeneration
+				&& Timestamp == IFileManager::Get().GetTimeStamp(*Path);
+			TSharedPtr<const AssetType> Result;
+			if (bCurrent)
+			{
+				if (Parser)
+				{
+					TStrongObjectPtr<UglTFRuntimeAsset> Asset(NewObject<UglTFRuntimeAsset>());
+					Asset->SetParser(Parser.ToSharedRef());
+					Result = Build(*Asset.Get());
+				}
+				Cache.Add(Path, {Timestamp, Result});
+			}
+			for (const FCompletion& Callback : Finished)
+			{
+				Callback(Result, bCurrent);
+			}
+		});
+	});
+}
+
+TSharedPtr<const FC2UFirstPersonClip> BuildFirstPersonClip(UglTFRuntimeAsset& Asset)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(C2U_BuildFirstPersonClip);
+	TSharedRef<FC2UFirstPersonClip> Clip = MakeShared<FC2UFirstPersonClip>();
+	if (ReadInspectTracks(Asset, Clip->Tracks, true) && FMath::IsFinite(Clip->Tracks.Duration))
+	{
+		return Clip;
+	}
+	return nullptr;
+}
 }
 
 void UC2UWeaponModel::ReleaseWarmAnimationCache()
 {
+	++GAnimationCacheGeneration;
 	WarmFirstPersonClips().Reset();
 }
 
 struct FC2UWeaponInspectClip
 {
 	FInspectTracks Tracks;
+	TSharedPtr<const FC2UFirstPersonClip> FirstPerson;
 	TMap<EInspectJoint, FTransform> Neutral;
+
+	const FInspectTracks& GetTracks() const { return FirstPerson ? FirstPerson->Tracks : Tracks; }
 
 	TOptional<FTransform> SampleDelta(EInspectJoint Joint, float Time) const
 	{
 		const FTransform* Idle = Neutral.Find(Joint);
-		const TOptional<FTransform> Pose = Tracks.Sample(Joint, Time);
+		const TOptional<FTransform> Pose = GetTracks().Sample(Joint, Time);
 		return Idle && Pose.IsSet() ? TOptional<FTransform>(InspectDelta(Pose.GetValue(), *Idle)) : TOptional<FTransform>();
 	}
 };
@@ -882,6 +1002,7 @@ bool UC2UWeaponModel::LoadWeapon(const FString& WeaponName, const FString& SkinK
 		const FString SkinPath = ManifestModelPath(**Skins, SkinKey, CacheDir);
 		if (TryLoadModelFile(SkinPath))
 		{
+			PendingDefaultPath = IsModelPending() ? ManifestModelPath(**Weapon, TEXT("default"), CacheDir) : FString();
 			SetInspectWeaponKey(Key);
 			return true;
 		}
@@ -934,12 +1055,13 @@ bool UC2UWeaponModel::TryLoadModelFile(const FString& GltfPath)
 		{
 			// Viewer: import in the background and show the model when it is ready (the
 			// hand holds nothing meanwhile) instead of stalling the frame for seconds.
-			ClearModel();
-			if (!StartAsyncImport(Path, Timestamp))
+			if (PendingPath != Path || PendingTimestamp != Timestamp)
 			{
-				return false;
+				ClearModel();
+				PendingPath = Path;
+				PendingTimestamp = Timestamp;
+				StartAsyncImport(Path, Timestamp);
 			}
-			PendingPath = Path;
 			return true;
 		}
 		TRACE_CPUPROFILER_EVENT_SCOPE(C2U_ImportWeaponMesh);
@@ -958,7 +1080,10 @@ bool UC2UWeaponModel::TryLoadModelFile(const FString& GltfPath)
 		return false;
 	}
 
-	ClearModel();
+	if (!MeshComponents.IsEmpty() || !LoadedPath.IsEmpty() || !PendingPath.IsEmpty())
+	{
+		ClearModel();
+	}
 	for (const FWeaponMesh& Entry : Cached->Meshes)
 	{
 		UMeshComponent* Component;
@@ -1014,6 +1139,8 @@ bool UC2UWeaponModel::LoadInspectAnimation(const FString& ClipPath, const FStrin
 {
 	ResetInspectPose();
 	InspectClip.Reset();
+	InspectClipPath.Reset();
+	InspectIdlePath.Reset();
 	bTriedInspectManifest = true;
 	if (ClipPath.IsEmpty() || IdlePath.IsEmpty())
 	{
@@ -1072,25 +1199,66 @@ bool UC2UWeaponModel::LoadInspectAnimation(const FString& ClipPath, const FStrin
 
 bool UC2UWeaponModel::ResolveInspectAnimation()
 {
-	if (bTriedInspectManifest || InspectWeaponKey.IsEmpty())
+	if (!bTriedInspectManifest && !InspectWeaponKey.IsEmpty())
+	{
+		bTriedInspectManifest = true;
+		const FString CacheDir = DefaultCacheDirectory();
+		const TSharedPtr<FJsonObject> Root = ReadWeaponManifest(CacheDir, true);
+		const TSharedPtr<FJsonObject>* Weapons = nullptr;
+		const TSharedPtr<FJsonObject>* Weapon = nullptr;
+		int32 Version = 0;
+		if (Root && Root->TryGetNumberField(TEXT("version"), Version) && Version == 1
+			&& Root->TryGetObjectField(TEXT("weapons"), Weapons) && (*Weapons)->TryGetObjectField(InspectWeaponKey, Weapon))
+		{
+			InspectClipPath = ManifestAssetPath(**Weapon, TEXT("gltf"), CacheDir);
+			InspectIdlePath = ManifestAssetPath(**Weapon, TEXT("idle_gltf"), CacheDir);
+		}
+	}
+	if (InspectClip || InspectClipPath.IsEmpty() || InspectIdlePath.IsEmpty())
 	{
 		return InspectClip.IsValid();
 	}
 
-	bTriedInspectManifest = true;
-	const FString CacheDir = DefaultCacheDirectory();
-	const TSharedPtr<FJsonObject> Root = ReadWeaponManifest(CacheDir, true);
-	const TSharedPtr<FJsonObject>* Weapons = nullptr;
-	const TSharedPtr<FJsonObject>* Weapon = nullptr;
-	int32 Version = 0;
-	if (!Root
-		|| !Root->TryGetNumberField(TEXT("version"), Version) || Version != 1
-		|| !Root->TryGetObjectField(TEXT("weapons"), Weapons) || !(*Weapons)->TryGetObjectField(InspectWeaponKey, Weapon))
+	if (!GAsyncWeaponImports)
+	{
+		const FString Clip = MoveTemp(InspectClipPath);
+		const FString Idle = MoveTemp(InspectIdlePath);
+		return LoadInspectAnimation(Clip, Idle);
+	}
+
+	const TSharedPtr<const FC2UFirstPersonClip> Source = FindFirstPersonClip(InspectClipPath);
+	const TSharedPtr<const FC2UFirstPersonClip> Idle = FindFirstPersonClip(InspectIdlePath);
+	if (PendingFirstPersonClips.Contains(InspectClipPath) || PendingFirstPersonClips.Contains(InspectIdlePath))
 	{
 		return false;
 	}
-	return LoadInspectAnimation(ManifestAssetPath(**Weapon, TEXT("gltf"), CacheDir),
-		ManifestAssetPath(**Weapon, TEXT("idle_gltf"), CacheDir));
+	InspectClipPath.Reset();
+	InspectIdlePath.Reset();
+	if (!Source || !Idle || Source->Tracks.Duration <= 0.0f)
+	{
+		return false;
+	}
+	const int32* Weapon = Source->Tracks.Joints.Find(EInspectJoint::Weapon);
+	const int32* IdleWeapon = Idle->Tracks.Joints.Find(EInspectJoint::Weapon);
+	if (!Weapon || !IdleWeapon || !Source->Tracks.Nodes.FindChecked(*Weapon).Curve || !Idle->Tracks.Nodes.FindChecked(*IdleWeapon).Curve)
+	{
+		return false;
+	}
+	TSharedRef<FC2UWeaponInspectClip> Clip = MakeShared<FC2UWeaponInspectClip>();
+	Clip->FirstPerson = Source;
+	for (const auto& Joint : Idle->Tracks.Joints)
+	{
+		if (const TOptional<FTransform> Pose = Idle->Tracks.Sample(Joint.Key, 0.0f))
+		{
+			Clip->Neutral.Add(Joint.Key, *Pose);
+		}
+	}
+	if (!Clip->SampleDelta(EInspectJoint::Weapon, 0.0f))
+	{
+		return false;
+	}
+	InspectClip = Clip;
+	return true;
 }
 
 const FC2UFirstPersonClip* UC2UWeaponModel::ResolveFirstPersonAnimation(EC2UFirstPersonAction Action)
@@ -1098,6 +1266,10 @@ const FC2UFirstPersonClip* UC2UWeaponModel::ResolveFirstPersonAnimation(EC2UFirs
 	if (!bTriedFirstPersonManifest)
 	{
 		bTriedFirstPersonManifest = true;
+		if (GAsyncWeaponImports)
+		{
+			ResolveInspectAnimation();
+		}
 		const FString CacheDir = DefaultCacheDirectory();
 		const TSharedPtr<FJsonObject> Root = InspectWeaponKey.IsEmpty() ? nullptr : ReadWeaponManifest(CacheDir, true);
 		const TSharedPtr<FJsonObject>* Weapons = nullptr;
@@ -1151,32 +1323,68 @@ const FC2UFirstPersonClip* UC2UWeaponModel::ResolveFirstPersonAnimation(EC2UFirs
 	{
 		return Loaded->Get();
 	}
-	TSharedPtr<const FC2UFirstPersonClip>& Loaded = FirstPersonClips.Add(Action);
 	const FString* Path = FirstPersonClipPaths.Find(Action);
-	if (!Path || Path->IsEmpty())
+	TSharedPtr<const FC2UFirstPersonClip> Loaded = Path ? FindFirstPersonClip(*Path) : nullptr;
+	if (!Path || !PendingFirstPersonClips.Contains(*Path))
+	{
+		return FirstPersonClips.Add(Action, MoveTemp(Loaded)).Get();
+	}
+	return nullptr;
+}
+
+TSharedPtr<const FC2UFirstPersonClip> UC2UWeaponModel::FindFirstPersonClip(const FString& Path)
+{
+	if (Path.IsEmpty() || (GAsyncWeaponImports && PendingFirstPersonClips.Contains(Path)))
 	{
 		return nullptr;
 	}
-
-	auto& Cache = WarmFirstPersonClips();
-	const FDateTime Timestamp = IFileManager::Get().GetTimeStamp(**Path);
-	if (const FCachedFirstPersonClip* Cached = Cache.Find(*Path); Cached && Cached->Timestamp == Timestamp)
+	if (const TSharedPtr<const FC2UFirstPersonClip>* Clip = LoadedFirstPersonClips.Find(Path))
 	{
-		Loaded = Cached->Clip;
-		return Loaded.Get();
+		return *Clip;
+	}
+	const FDateTime Timestamp = IFileManager::Get().GetTimeStamp(*Path);
+	auto& Cache = WarmFirstPersonClips();
+	if (const FCachedFirstPersonClip* Cached = Cache.Find(Path); Cached && Cached->Timestamp == Timestamp)
+	{
+		return LoadedFirstPersonClips.Add(Path, Cached->Asset);
 	}
 
+	TSharedPtr<const FC2UFirstPersonClip> Loaded;
 	if (Timestamp != FDateTime::MinValue())
 	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(C2U_ReadFirstPersonClip);
-		TSharedRef<FC2UFirstPersonClip> Clip = MakeShared<FC2UFirstPersonClip>();
-		if (ReadInspectTracks(*Path, Clip->Tracks, true) && FMath::IsFinite(Clip->Tracks.Duration))
+		if (GAsyncWeaponImports)
 		{
-			Loaded = Clip;
+			PendingFirstPersonClips.Add(Path);
+			RequestAnimation<FC2UFirstPersonClip>(FWeaponFileVersion(Path, Timestamp), Cache, &BuildFirstPersonClip,
+				[Weak = TWeakObjectPtr<UC2UWeaponModel>(this), Generation = AnimationGeneration, Path]
+				(TSharedPtr<const FC2UFirstPersonClip> Clip, bool bCurrent)
+				{
+					UC2UWeaponModel* Model = Weak.Get();
+					if (!Model || Model->AnimationGeneration != Generation)
+					{
+						return;
+					}
+					Model->PendingFirstPersonClips.Remove(Path);
+					if (bCurrent)
+					{
+						Model->LoadedFirstPersonClips.Add(Path, MoveTemp(Clip));
+					}
+					if (Model->OnAnimationReady)
+					{
+						Model->OnAnimationReady();
+					}
+				});
+			return nullptr;
+		}
+		const FglTFRuntimeConfig Config;
+		TStrongObjectPtr<UglTFRuntimeAsset> Asset(UglTFRuntimeFunctionLibrary::glTFLoadAssetFromFilename(Path, false, Config));
+		if (Asset)
+		{
+			Loaded = BuildFirstPersonClip(*Asset.Get());
 		}
 	}
-	Cache.Add(*Path, {Timestamp, Loaded});
-	return Loaded.Get();
+	Cache.Add(Path, {Timestamp, Loaded});
+	return LoadedFirstPersonClips.Add(Path, MoveTemp(Loaded));
 }
 
 double UC2UWeaponModel::GetFirstPersonDuration(EC2UFirstPersonAction Action)
@@ -1270,7 +1478,7 @@ void UC2UWeaponModel::ResetFirstPersonAnimation()
 
 double UC2UWeaponModel::GetInspectDuration()
 {
-	return ResolveInspectAnimation() ? InspectClip->Tracks.Duration : 0.0;
+	return ResolveInspectAnimation() ? InspectClip->GetTracks().Duration : 0.0;
 }
 
 bool UC2UWeaponModel::ApplyInspectPose(double TimeSeconds, FC2UWeaponInspectPose* OutPose)
@@ -1302,7 +1510,7 @@ bool UC2UWeaponModel::ApplyInspectPose(double TimeSeconds, FC2UWeaponInspectPose
 	SetRelativeLocationAndRotation(Base.GetLocation() + WeaponDelta->GetLocation(),
 		WeaponDelta->GetRotation() * Base.GetRotation());
 	TMap<FName, FTransform> BoneLocals;
-	InspectClip->Tracks.SampleWeaponBones(WeaponModelRigName, Time, BoneLocals);
+	InspectClip->GetTracks().SampleWeaponBones(WeaponModelRigName, Time, BoneLocals);
 	ApplyWeaponBonePose(BoneLocals);
 
 	if (OutPose)
@@ -1338,15 +1546,21 @@ void UC2UWeaponModel::SetInspectWeaponKey(const FString& Key)
 
 void UC2UWeaponModel::ResetAnimationAssets()
 {
+	++AnimationGeneration;
 	GripPose.Reset();
 	bTriedGripPose = false;
+	bGripPosePending = false;
 	ResetInspectPose();
 	InspectClip.Reset();
 	InspectWeaponKey.Reset();
 	bTriedInspectManifest = false;
+	InspectClipPath.Reset();
+	InspectIdlePath.Reset();
 	ResetFirstPersonAnimation();
 	FirstPersonClipPaths.Reset();
 	FirstPersonClips.Reset();
+	PendingFirstPersonClips.Reset();
+	LoadedFirstPersonClips.Reset();
 	bTriedFirstPersonManifest = false;
 	bUseInspectStartForIdle = false;
 }
@@ -1354,6 +1568,7 @@ void UC2UWeaponModel::ResetAnimationAssets()
 void UC2UWeaponModel::ClearModel()
 {
 	PendingPath.Reset();
+	PendingDefaultPath.Reset();
 	ResetAnimationAssets();
 	WeaponBone.Reset();
 	WeaponModelRigName.Reset();
@@ -1508,23 +1723,15 @@ namespace
 {
 // Reads the first frame of an original first-person idle clip: finger bone local rotations and
 // the left hand relative to the right, converted to the agent bone representation.
-bool ReadGripPose(const FString& Path, FC2UGripPose& Out)
+bool ReadGripPose(UglTFRuntimeAsset& Asset, FC2UGripPose& Out)
 {
-	const double PerfStart = FPlatformTime::Seconds();
-	ON_SCOPE_EXIT { UE_LOG(LogTemp, Verbose, TEXT("[perf] %s %.0f ms %s"), TEXT("read grip pose"), (FPlatformTime::Seconds() - PerfStart) * 1000.0, *FPaths::GetCleanFilename(Path)); };
-	FglTFRuntimeConfig Config;
-	TStrongObjectPtr<UglTFRuntimeAsset> Asset(UglTFRuntimeFunctionLibrary::glTFLoadAssetFromFilename(Path, false, Config));
-	if (!Asset)
-	{
-		return false;
-	}
-	const TArray<FglTFRuntimeNode> Nodes = Asset->GetNodes();
+	const TArray<FglTFRuntimeNode> Nodes = Asset.GetNodes();
 	TArray<FTransform> Local;
 	Local.SetNum(Nodes.Num());
 	for (int32 I = 0; I < Nodes.Num(); ++I)
 	{
 		Local[I] = Nodes[I].Transform;
-		TStrongObjectPtr<UglTFRuntimeAnimationCurve> Curve(Asset->LoadNodeAnimationCurve(I));
+		TStrongObjectPtr<UglTFRuntimeAnimationCurve> Curve(Asset.LoadNodeAnimationCurve(I));
 		if (Curve && Curve->glTFCurveAnimationIndex == 0)
 		{
 			const FTransform First = Curve->GetTransformValue(0.0f);
@@ -1601,11 +1808,18 @@ bool ReadGripPose(const FString& Path, FC2UGripPose& Out)
 	}
 	return !Out.Fingers.IsEmpty();
 }
+
+TSharedPtr<const FC2UGripPose> BuildGripPose(UglTFRuntimeAsset& Asset)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(C2U_BuildWeaponGrip);
+	TSharedRef<FC2UGripPose> Pose = MakeShared<FC2UGripPose>();
+	return ReadGripPose(Asset, *Pose) ? TSharedPtr<const FC2UGripPose>(Pose) : nullptr;
+}
 }
 
 TSharedPtr<const FC2UGripPose> UC2UWeaponModel::GetGripPose()
 {
-	if (bTriedGripPose || InspectWeaponKey.IsEmpty())
+	if (bTriedGripPose || InspectWeaponKey.IsEmpty() || (GAsyncWeaponImports && bGripPosePending))
 	{
 		return GripPose;
 	}
@@ -1620,37 +1834,65 @@ TSharedPtr<const FC2UGripPose> UC2UWeaponModel::GetGripPose()
 		return GripPose;
 	}
 	FString IdlePath = ManifestAssetPath(**Weapon, TEXT("idle_gltf"), CacheDir);
-	// Some knives ship no idle clip of their own; they are all held the same way in the
-	// default knife's grip, which shares their "weapon" bone layout.
-	const TSharedPtr<FJsonObject>* DefaultKnife = nullptr;
-	if (IdlePath.IsEmpty() && InspectWeaponKey.StartsWith(TEXT("knife"))
-		&& (*Weapons)->TryGetObjectField(TEXT("knife"), DefaultKnife))
+	if (InspectWeaponKey.StartsWith(TEXT("knife")) || InspectWeaponKey == TEXT("bayonet"))
 	{
-		IdlePath = ManifestAssetPath(**DefaultKnife, TEXT("idle_gltf"), CacheDir);
+		if (IdlePath.IsEmpty() || !FPaths::FileExists(*IdlePath))
+		{
+			// A variant's look-at opening frame preserves its own grip before falling back to the stock knife.
+			IdlePath = ManifestAssetPath(**Weapon, TEXT("gltf"), CacheDir);
+		}
+		const TSharedPtr<FJsonObject>* DefaultKnife = nullptr;
+		if ((IdlePath.IsEmpty() || !FPaths::FileExists(*IdlePath)) && (*Weapons)->TryGetObjectField(TEXT("knife"), DefaultKnife))
+		{
+			IdlePath = ManifestAssetPath(**DefaultKnife, TEXT("idle_gltf"), CacheDir);
+		}
 	}
 	if (IdlePath.IsEmpty())
 	{
 		return GripPose;
 	}
-	struct FCachedGrip
-	{
-		FDateTime Timestamp;
-		TSharedPtr<const FC2UGripPose> Pose;
-	};
+	using FCachedGrip = FCachedAnimation<FC2UGripPose>;
 	static TWeaponAssetCache<FString, FCachedGrip, 64> Cache;
 	const FDateTime Timestamp = IFileManager::Get().GetTimeStamp(*IdlePath);
 	if (const FCachedGrip* Cached = Cache.Find(IdlePath); Cached && Cached->Timestamp == Timestamp)
 	{
-		GripPose = Cached->Pose;
+		GripPose = Cached->Asset;
 		return GripPose;
 	}
 	if (Timestamp != FDateTime::MinValue())
 	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(C2U_ReadWeaponGrip);
-		TSharedRef<FC2UGripPose> Pose = MakeShared<FC2UGripPose>();
-		if (ReadGripPose(IdlePath, *Pose))
+		if (GAsyncWeaponImports)
 		{
-			GripPose = Pose;
+			bGripPosePending = true;
+			bTriedGripPose = false;
+			RequestAnimation<FC2UGripPose>(FWeaponFileVersion(IdlePath, Timestamp), Cache, &BuildGripPose,
+				[Weak = TWeakObjectPtr<UC2UWeaponModel>(this), Generation = AnimationGeneration]
+				(TSharedPtr<const FC2UGripPose> Pose, bool bCurrent)
+				{
+					UC2UWeaponModel* Model = Weak.Get();
+					if (!Model || Model->AnimationGeneration != Generation)
+					{
+						return;
+					}
+					Model->bGripPosePending = false;
+					Model->bTriedGripPose = bCurrent;
+					Model->GripPose = MoveTemp(Pose);
+					if (Model->GripPose && !Model->MeshComponents.IsEmpty() && Model->OnModelReady)
+					{
+						Model->OnModelReady();
+					}
+					if ((!bCurrent || Model->GripPose) && Model->OnAnimationReady)
+					{
+						Model->OnAnimationReady();
+					}
+				});
+			return nullptr;
+		}
+		const FglTFRuntimeConfig Config;
+		TStrongObjectPtr<UglTFRuntimeAsset> Asset(UglTFRuntimeFunctionLibrary::glTFLoadAssetFromFilename(IdlePath, false, Config));
+		if (Asset)
+		{
+			GripPose = BuildGripPose(*Asset.Get());
 		}
 	}
 	Cache.Add(IdlePath, {Timestamp, GripPose});
@@ -1663,58 +1905,127 @@ void UC2UWeaponModel::SetAsyncImports(bool bEnabled)
 	GAsyncWeaponImports = bEnabled;
 }
 
-bool UC2UWeaponModel::StartAsyncImport(const FString& Path, const FDateTime& Timestamp)
+void UC2UWeaponModel::StartAsyncImport(const FString& Path, const FDateTime& Timestamp)
 {
-	if (TStrongObjectPtr<UC2UWeaponImportTask>* Running = PendingWeaponImports().Find(Path))
+	const FWeaponFileVersion Version(Path, Timestamp);
+	if (TStrongObjectPtr<UC2UWeaponImportTask>* Running = PendingWeaponImports().Find(Version))
 	{
 		(*Running)->State->Waiters.AddUnique(this);
-		return true;
+		return;
 	}
-	TRACE_CPUPROFILER_EVENT_SCOPE(C2U_StartWeaponImport);
-	TSharedPtr<FAsyncWeaponImport> Import = MakeShared<FAsyncWeaponImport>();
-	Import->Path = Path;
-	Import->Timestamp = Timestamp;
-	TStrongObjectPtr<UglTFRuntimeAsset> Asset;
-	const double PrepareStart = FPlatformTime::Seconds();
-	const bool bPrepared = PrepareWeaponImport(Path, Asset, *Import);
-	UE_LOG(LogC2UWeaponModel, Verbose, TEXT("[perf] weapon prepare %.0f ms %s"), (FPlatformTime::Seconds() - PrepareStart) * 1000.0, *FPaths::GetCleanFilename(Path));
-	if (!bPrepared)
-	{
-		UE_LOG(LogC2UWeaponModel, Warning, TEXT("Could not load weapon model %s"), *Path);
-		FCachedWeaponMeshes Failed;
-		Failed.Timestamp = Timestamp;
-		Failed.bImportFailed = true;
-		WeaponMeshCache().Add(Path, MoveTemp(Failed));
-		return false;
-	}
-	Import->Waiters.Add(this);
+
 	TStrongObjectPtr<UC2UWeaponImportTask> Task(NewObject<UC2UWeaponImportTask>());
-	Task->Asset = Asset.Get();
-	Task->State = Import;
-	PendingWeaponImports().Add(Path, Task);
-	Task->Step();
-	return true;
+	Task->State = MakeShared<FAsyncWeaponImport>();
+	Task->State->Path = Path;
+	Task->State->Timestamp = Timestamp;
+	Task->State->Waiters.Add(this);
+	PendingWeaponImports().Add(Version, Task);
+	GQueuedWeaponImports.Add(Version);
+	UC2UWeaponImportTask::PumpQueue();
 }
 
-void UC2UWeaponModel::FinishAsyncImport(const FString& Path)
+void UC2UWeaponModel::FinishAsyncImport(const FString& Path, const FDateTime& Timestamp)
 {
-	if (PendingPath != Path)
+	if (PendingPath != Path || PendingTimestamp != Timestamp)
 	{
-		return; // switched to another weapon meanwhile
+		return; // switched to another weapon or file version meanwhile
 	}
-	// TryLoadModelFile clears the model first, which forgets the inspect key LoadWeapon set.
+
 	const FString Key = InspectWeaponKey;
-	if (TryLoadModelFile(Path))
+	const FString DefaultPath = MoveTemp(PendingDefaultPath);
+	PendingPath.Reset();
+	// TryLoadModelFile clears animation state when it attaches meshes. Keep the current
+	// clip requests and grip through this display-only change.
+	if (TryLoadModelFile(Path) || (DefaultPath != Path && TryLoadModelFile(DefaultPath)))
 	{
-		if (!Key.IsEmpty())
+		SetInspectWeaponKey(Key);
+		if (PendingPath == Path)
 		{
-			SetInspectWeaponKey(Key);
+			PendingDefaultPath = DefaultPath;
 		}
+	}
+	else
+	{
+		ClearModel();
+	}
+	if (!IsModelPending())
+	{
 		if (OnModelReady)
 		{
 			OnModelReady();
 		}
+		if (OnAnimationReady)
+		{
+			OnAnimationReady();
+		}
 	}
+}
+
+void UC2UWeaponImportTask::PumpQueue()
+{
+	// Queued requests no longer needed after a seek or switch should not start I/O.
+	GQueuedWeaponImports.RemoveAll([](const FWeaponFileVersion& Version)
+	{
+		auto& Pending = PendingWeaponImports();
+		const TArray<TWeakObjectPtr<UC2UWeaponModel>>& Waiters = Pending.FindChecked(Version)->State->Waiters;
+		const bool bWanted = Waiters.ContainsByPredicate([&Version](const TWeakObjectPtr<UC2UWeaponModel>& Waiter)
+		{
+			const UC2UWeaponModel* Model = Waiter.Get();
+			return Model && Model->PendingPath == Version.Key && Model->PendingTimestamp == Version.Value;
+		});
+		if (!bWanted)
+		{
+			Pending.Remove(Version);
+		}
+		return !bWanted;
+	});
+
+	while (GActiveWeaponImports < MaxActiveWeaponImports && !GQueuedWeaponImports.IsEmpty())
+	{
+		const FWeaponFileVersion Version = MoveTemp(GQueuedWeaponImports[0]);
+		GQueuedWeaponImports.RemoveAt(0, EAllowShrinking::No);
+		++GActiveWeaponImports;
+		PendingWeaponImports().FindChecked(Version)->Start();
+	}
+}
+
+void UC2UWeaponImportTask::Start()
+{
+	// State and the task are kept alive in PendingWeaponImports through the final callback.
+	FAsyncWeaponImport* Import = State.Get();
+	Async(EAsyncExecution::ThreadPool, [this, Import]
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(C2U_PrepareWeaponImport);
+		const FglTFRuntimeConfig Config;
+		TSharedPtr<FglTFRuntimeParser> Parser = FglTFRuntimeParser::FromFilename(Import->Path, Config);
+		if (Parser && !PrepareWeaponImport(*Parser, *Import))
+		{
+			Parser.Reset();
+		}
+		AsyncTask(ENamedThreads::GameThread, [this, Parser = MoveTemp(Parser)]() mutable
+		{
+			BeginMeshes(MoveTemp(Parser));
+		});
+	});
+}
+
+void UC2UWeaponImportTask::BeginMeshes(TSharedPtr<FglTFRuntimeParser> Parser)
+{
+	if (!Parser)
+	{
+		UE_LOG(LogC2UWeaponModel, Warning, TEXT("Could not prepare weapon model %s"), *State->Path);
+		Finish();
+		return;
+	}
+	if (IFileManager::Get().GetTimeStamp(*State->Path) != State->Timestamp)
+	{
+		Finish();
+		return;
+	}
+	Asset = NewObject<UglTFRuntimeAsset>(this);
+	Asset->SetParser(Parser.ToSharedRef());
+	ConfigureWeaponImport(*State);
+	Step();
 }
 
 void UC2UWeaponImportTask::Step()
@@ -1776,16 +2087,22 @@ void UC2UWeaponImportTask::Finish()
 	const TSharedPtr<FAsyncWeaponImport> Import = State;
 	Import->Result.Timestamp = Import->Timestamp;
 	Import->Result.bImportFailed |= Import->Result.Meshes.IsEmpty();
-	WeaponMeshCache().Add(Import->Path, MoveTemp(Import->Result));
+	const bool bCurrentVersion = IFileManager::Get().GetTimeStamp(*Import->Path) == Import->Timestamp;
+	if (bCurrentVersion)
+	{
+		WeaponMeshCache().Add(Import->Path, MoveTemp(Import->Result));
+	}
 	TStrongObjectPtr<UC2UWeaponImportTask> Self(this);
-	PendingWeaponImports().Remove(Import->Path);
+	PendingWeaponImports().Remove(FWeaponFileVersion(Import->Path, Import->Timestamp));
 	for (const TWeakObjectPtr<UC2UWeaponModel>& Waiter : Import->Waiters)
 	{
 		if (UC2UWeaponModel* Model = Waiter.Get())
 		{
-			Model->FinishAsyncImport(Import->Path);
+			Model->FinishAsyncImport(Import->Path, Import->Timestamp);
 		}
 	}
 	Loaded.Reset();
 	Asset = nullptr;
+	--GActiveWeaponImports;
+	PumpQueue();
 }

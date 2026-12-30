@@ -1,4 +1,4 @@
-﻿// C2U's own sky and time of day. The map's baked lighting is never used; this
+// C2U's own sky and time of day. The map's baked lighting is never used; this
 // actor lights everything dynamically, so any time of day works:
 //
 //  - Sun and moon directional lights placed from latitude / day / time
@@ -139,6 +139,9 @@ public:
 	// Overrides the rendered weather without changing the clear-weather cloud settings.
 	UFUNCTION(BlueprintCallable, Category = "C2U|Weather")
 	void SetStormEnabled(bool bEnabled);
+	void SetWetReflectionQuality(bool bEnabled);
+	void SetClipExposureFilter(float Stops);
+	void SetRecordedMotionBlurScale(float Scale);
 
 	UFUNCTION(BlueprintPure, Category = "C2U|Weather")
 	bool IsStormEnabled() const { return bStormEnabled; }

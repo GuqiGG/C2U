@@ -91,6 +91,8 @@ const EVENTS: &[&str] = &[
     "decoy_detonate",
     "inferno_startburn",
     "inferno_expire",
+    "bomb_beginplant",
+    "bomb_abortplant",
     "bomb_planted",
     "bomb_defused",
     "bomb_exploded",

@@ -14,7 +14,11 @@
 #include "C2UReplayActor.h"
 #include "C2UWeaponModel.h"
 #include "C2UPlayerProxy.h"
+#include "C2UPlayerController.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Components/PoseableMeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "C2USceneFile.h"
 #include "Engine/Engine.h"
 #include "Engine/SkeletalMesh.h"
@@ -22,10 +26,14 @@
 #include "Engine/Texture2D.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/World.h"
+#include "Async/TaskGraphInterfaces.h"
 #include "HAL/PlatformMemory.h"
+#include "HAL/PlatformProcess.h"
 #include "HAL/LowLevelMemTracker.h"
 #include "Math/RandomStream.h"
 #include "Misc/App.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "RenderingThread.h"
@@ -353,6 +361,91 @@ bool FC2UPerfReplayTest::RunTest(const FString& Parameters)
 	FlushRenderingCommands();
 	AddInfo(MemoryLine(TEXT("end")));
 	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FC2UColdSwitchTest, "C2U.Perf.ColdSwitch",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FC2UColdSwitchTest::RunTest(const FString& Parameters)
+{
+	const FString ScenePath = FPlatformMisc::GetEnvironmentVariable(TEXT("C2U_PERF_SCENE"));
+	if (ScenePath.IsEmpty()) { AddError(TEXT("Set C2U_PERF_SCENE to a recorded replay")); return false; }
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false, TEXT("C2UColdSwitchWorld"));
+	GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);
+	ON_SCOPE_EXIT
+	{
+		UC2UWeaponModel::SetAsyncImports(false);
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
+	AC2UPlayerController* Control = World->SpawnActor<AC2UPlayerController>();
+	if (World->GetFirstPlayerController() != Control) { World->AddController(Control); }
+	if (!Control->PlayerCameraManager)
+	{
+		Control->PlayerCameraManager = World->SpawnActor<APlayerCameraManager>();
+		Control->PlayerCameraManager->InitializeFor(Control);
+	}
+	Control->SetViewTarget(Control);
+	AC2UReplayActor* Replay = World->SpawnActor<AC2UReplayActor>();
+	FString Error;
+	if (!Replay->LoadScene(ScenePath, Error)) { AddError(Error); return false; }
+	const auto Players = Replay->GetProxies();
+	const auto& Scene = *Replay->GetScene();
+	Replay->SetPlaybackTick(Scene.Meta.FirstTick + Scene.Meta.TickRate * 62.0);
+	const bool bSync = FParse::Param(FCommandLine::Get(), TEXT("C2USyncAgentView"));
+	UC2UWeaponModel::SetAsyncImports(!bSync);
+	TArray<int32> Alive;
+	double ColdViewMs = 0.0, WarmViewMs = 0.0;
+	for (int32 Index = 0; Index < Players.Num(); ++Index)
+	{
+		if (!Replay->CanSpectate(Index)) { continue; }
+		Alive.Add(Index);
+		const double Start = FPlatformTime::Seconds();
+		TestTrue(TEXT("Switch immediately selects the requested living player"), Replay->ViewPlayer(Index) && Control->GetViewTarget() == Players[Index]);
+		ColdViewMs = FMath::Max(ColdViewMs, (FPlatformTime::Seconds() - Start) * 1000.0);
+	}
+	TestTrue(TEXT("The recorded interval contains multiple living POVs"), Alive.Num() >= 2);
+	const double Deadline = FPlatformTime::Seconds() + 2.0;
+	while (FPlatformTime::Seconds() < Deadline)
+	{
+		FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+		Replay->Tick(0.f);
+		FPlatformProcess::Sleep(0.005f);
+	}
+	if (!Alive.IsEmpty())
+	{
+		TestTrue(TEXT("Async completions do not change the last selected POV"), Control->GetViewTarget() == Players[Alive.Last()]);
+	}
+	for (int32 Index : Alive)
+	{
+		const double Start = FPlatformTime::Seconds();
+		Replay->ViewPlayer(Index);
+		WarmViewMs = FMath::Max(WarmViewMs, (FPlatformTime::Seconds() - Start) * 1000.0);
+	}
+	// Use a separate model to time a rapid weapon request sequence and exercise path replacement.
+	AC2UPlayerProxy* WeaponOwner = World->SpawnActor<AC2UPlayerProxy>();
+	UC2UWeaponModel* Probe = NewObject<UC2UWeaponModel>(WeaponOwner);
+	WeaponOwner->AddInstanceComponent(Probe);
+	Probe->RegisterComponent();
+	double WeaponRequestMs = 0.0;
+	for (const TCHAR* Name : {TEXT("AWP"), TEXT("P250"), TEXT("AK-47")})
+	{
+		const double Start = FPlatformTime::Seconds();
+		Probe->LoadWeapon(Name);
+		Probe->GetFirstPersonDuration(EC2UFirstPersonAction::Idle);
+		WeaponRequestMs = FMath::Max(WeaponRequestMs, (FPlatformTime::Seconds() - Start) * 1000.0);
+	}
+	const double WeaponDeadline = FPlatformTime::Seconds() + 10.0;
+	while (Probe->IsModelPending() && FPlatformTime::Seconds() < WeaponDeadline)
+	{
+		FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+		FPlatformProcess::Sleep(0.005f);
+	}
+	TestFalse(TEXT("Latest weapon request completes after rapid switches"), Probe->IsModelPending());
+	AddInfo(FString::Printf(TEXT("Weapon requests including first action lookup: max %.2f ms"), WeaponRequestMs));
+	AddInfo(FString::Printf(TEXT("%s, %d POVs: cold switch max %.2f ms, second pass max %.2f ms"),
+		bSync ? TEXT("synchronous") : TEXT("asynchronous"), Alive.Num(), ColdViewMs, WarmViewMs));
+	return !HasAnyErrors();
 }
 
 #endif

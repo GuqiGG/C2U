@@ -396,9 +396,9 @@ void AC2URagdoll::SetReplayAge(const double AgeSeconds)
 	}
 }
 
-void AC2URagdoll::SetAgentAppearance(const FString& GltfPath)
+void AC2URagdoll::SetAgentAppearance(const FString& GltfPath, bool bCachedOnly)
 {
-	if (GltfPath.IsEmpty() || AgentParts.IsEmpty())
+	if (GltfPath.IsEmpty() || AgentParts.IsEmpty() || (bCachedOnly && !UC2UAgentModel::IsWorldAppearanceCached(GltfPath)))
 	{
 		return;
 	}
@@ -409,7 +409,6 @@ void AC2URagdoll::SetAgentAppearance(const FString& GltfPath)
 		AddInstanceComponent(AgentAppearance);
 		AgentAppearance->RegisterComponent();
 	}
-	UpdateAgentPose();
 }
 
 void AC2URagdoll::UpdateAgentPose()

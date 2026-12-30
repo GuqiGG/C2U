@@ -1,4 +1,4 @@
-# Render a player POV clip using the existing UE automation capture and local FFmpeg.
+# Record a player POV clip from the UE game viewport and encode it with local FFmpeg.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Scene,
@@ -11,8 +11,14 @@ param(
     [string]$TimeOfDay = '12',
     [ValidateRange(0,2147483647)][int]$ViewerPid = 0,
     [switch]$Storm,
+    [switch]$Stylized,
     [string]$NightLift = '0.5',
-    [switch]$NoRayTracing
+    [ValidateRange(0, 1)][int]$WaxyWetReflections,
+    [switch]$NoRayTracing,
+    [ValidateRange(2, 3840)][int]$Width = 1920,
+    [ValidateRange(2, 2160)][int]$Height = 1080,
+    [ValidateRange(1, 120)][int]$Fps = 30,
+    [ValidateRange(0, 200)][int]$BitrateMbps = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,6 +59,10 @@ try {
     if ($Start -lt 0 -or $Duration -le 0 -or $SunTime -lt 0 -or $SunTime -gt 24) {
         throw 'The clip range or time of day is invalid.'
     }
+    if ($Width % 2 -ne 0 -or $Height % 2 -ne 0) { throw 'Export dimensions must be even for yuv420p.' }
+    $FpsText = $Fps.ToString($Culture)
+    $WidthText = $Width.ToString($Culture)
+    $HeightText = $Height.ToString($Culture)
     $Root = (Resolve-Path -LiteralPath "$PSScriptRoot/..").Path
     $Project = Get-Item -LiteralPath (Join-Path $Root 'renderer/C2URenderer.uproject')
     $SceneFile = Get-Item -LiteralPath $Scene
@@ -88,7 +98,8 @@ try {
     # The viewer records itself (-C2URecord): the clip looks exactly like the viewer (lighting,
     # exposure, GPU effects, HUD), which a scene capture in a separate world could not match.
     $EditorArgs = @(
-        $Project.FullName, '-game', '-RenderOffScreen', '-windowed', '-ResX=1920', '-ResY=1080', '-ForceRes',
+        $Project.FullName, '-game', '-RenderOffScreen', '-windowed', "-ResX=$WidthText", "-ResY=$HeightText", '-ForceRes',
+        "-C2URecordWidth=$WidthText", "-C2URecordHeight=$HeightText", "-C2UFps=$FpsText",
         "-C2UScene=$($SceneFile.FullName)", "-C2UMap=$($MapFile.FullName)",
         ('-C2UTime=' + $SunTime.ToString('R', $Culture)),
         "-C2URecord=$Frames", "-C2UProgress=$ProgressPath",
@@ -97,9 +108,13 @@ try {
         "-abslog=$EditorLog", '-unattended', '-nosplash', '-nosound', '-nopause', '-stdout', '-FullStdOutLogOutput'
     )
     if ($Storm) { $EditorArgs += '-C2UStorm' }
+    if ($Stylized) { $EditorArgs += '-C2UStylizedClip' }
     $Lift = [double]::Parse($NightLift, $Culture)
     if ($Lift -lt 0 -or $Lift -gt 1) { throw 'NightLift must be between 0 and 1.' }
     $EditorArgs += ('-C2UNightLift=' + $Lift.ToString('R', $Culture))
+    if ($PSBoundParameters.ContainsKey('WaxyWetReflections')) {
+        $EditorArgs += ('-C2UWaxyWetReflections=' + $WaxyWetReflections.ToString($Culture))
+    }
     # Full shadow page pool: at 2048 pages the clips lost shadows (page pool overflow warnings).
     $EditorArgs += '-ini:Engine:[SystemSettings]:r.Shadow.Virtual.MaxPhysicalPages=4096,[SystemSettings]:r.MaterialQualityLevel=3'
     if ($NoRayTracing) { $EditorArgs += '-noraytracing' }
@@ -113,17 +128,32 @@ try {
     }
 
     $FrameCount = 0
-    $Capture = Select-String -LiteralPath $EditorLog -Pattern 'C2U movie: player .*?, (\d+) frames at 30 fps' | Select-Object -Last 1
-    if ($Capture) { $FrameCount = [int]$Capture.Matches[0].Groups[1].Value }
+    $Capture = Select-String -LiteralPath $EditorLog -Pattern 'C2U movie: player .*?, (\d+) frames at (\d+) fps$' | Select-Object -Last 1
+    if ($Capture -and [int]$Capture.Matches[0].Groups[2].Value -eq $Fps) {
+        $FrameCount = [int]$Capture.Matches[0].Groups[1].Value
+    }
     if ($FrameCount -lt 1 -or @(Get-ChildItem -LiteralPath $Frames -Filter 'frame-*.jpg' -File).Count -ne $FrameCount) {
         throw "UE clip capture produced incomplete frames. See $EditorLog"
+    }
+    $Audio = Join-Path $Stage 'audio.wav'
+    if (-not (Test-Path -LiteralPath $Audio -PathType Leaf) -or (Get-Item -LiteralPath $Audio).Length -le 44) {
+        throw "UE clip recording did not produce its audio track. See $EditorLog"
     }
     $Temporary = Join-Path $Stage 'clip.mp4'
     Write-ClipProgress 'encoding' 0 $FrameCount
     $EncodeArgs = @('-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats', '-stats_period', '0.5',
-        '-progress', 'pipe:1', '-f', 'image2', '-framerate', '30',
-        '-start_number', '0', '-i', (Join-Path $Frames 'frame-%06d.jpg'), '-frames:v', $FrameCount,
-        '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', '-movflags', '+faststart', $Temporary)
+        '-progress', 'pipe:1', '-f', 'image2', '-framerate', $FpsText,
+        '-start_number', '0', '-i', (Join-Path $Frames 'frame-%06d.jpg'), '-i', $Audio,
+        '-map', '0:v:0', '-map', '1:a:0',
+        '-c:a', 'aac', '-b:a', '192k', '-c:v', 'libx264', '-pix_fmt', 'yuv420p')
+    if ($BitrateMbps -gt 0) {
+        $RateLimit = $BitrateMbps.ToString($Culture) + 'M'
+        $RateBuffer = ($BitrateMbps * 250).ToString($Culture) + 'k'
+        $EncodeArgs += @('-b:v', $RateLimit, '-maxrate', $RateLimit, '-bufsize', $RateBuffer, '-x264-params', 'vbv-init=0.1')
+    } else {
+        $EncodeArgs += @('-crf', '18')
+    }
+    $EncodeArgs += @('-movflags', '+faststart', $Temporary)
     $ErrorActionPreference = 'Continue'
     $Encoded = 0
     & $Ffmpeg.Source @EncodeArgs | ForEach-Object {
@@ -137,10 +167,11 @@ try {
     }
     $EncodeExit = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
-    if ($EncodeExit -ne 0 -or -not (Test-Path -LiteralPath $Temporary -PathType Leaf) -or (Get-Item -LiteralPath $Temporary).Length -le 0) {
+    if ($EncodeExit -ne 0 -or $Encoded -ne $FrameCount -or -not (Test-Path -LiteralPath $Temporary -PathType Leaf) -or (Get-Item -LiteralPath $Temporary).Length -le 0) {
         throw "FFmpeg could not encode the MP4 (exit $EncodeExit). See $Stage"
     }
     [IO.File]::Move($Temporary, $Output)
+    Remove-Item -LiteralPath $Audio -ErrorAction SilentlyContinue
     Write-ClipProgress 'encoding' $FrameCount $FrameCount
     Get-ChildItem -LiteralPath $Frames -Filter 'frame-*.jpg' -File | Remove-Item -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $Frames -ErrorAction SilentlyContinue

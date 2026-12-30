@@ -53,7 +53,8 @@
 
   /* Hero */
   .hero { position: relative; min-height: min(86vh, 760px); display: flex; align-items: flex-end; overflow: hidden; }
-  .hero img.bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  /* Parallax layers are taller than their frame and move slower than the page (see script). */
+  .hero .bg { position: absolute; left: 0; top: -12%; width: 100%; height: 124%; object-fit: cover; will-change: transform; }
   .hero::after {
     content: ""; position: absolute; inset: 0;
     background:
@@ -137,6 +138,23 @@
   .road b { color: var(--ink); }
   @media (max-width: 760px) { .road { grid-template-columns: 1fr; } }
 
+  /* Parallax band */
+  .band { position: relative; height: min(70vh, 560px); overflow: hidden; display: flex; align-items: center; border-top: 1px solid var(--line); }
+  .band img { position: absolute; left: 0; top: -20%; width: 100%; height: 140%; object-fit: cover; will-change: transform; }
+  .band::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, rgba(11,13,16,0.85), rgba(11,13,16,0.2) 70%); }
+  .band .wrap { position: relative; z-index: 1; }
+  .band h2 { font-size: clamp(28px, 4.5vw, 48px); margin: 0 0 10px; }
+  .band p { color: #cfd6dc; max-width: 520px; margin: 0; }
+
+  /* Downloads */
+  .dl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .dl .card { display: flex; flex-direction: column; gap: 10px; }
+  .dl .card p { flex: 1; }
+  .dl .btn { align-self: flex-start; }
+  .btn.disabled { opacity: 0.45; pointer-events: none; }
+  .dl code.inline { font-size: 13px; background: #080a0c; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; display: block; overflow-x: auto; white-space: nowrap; color: #d6dde3; }
+  @media (max-width: 860px) { .dl { grid-template-columns: 1fr; } }
+
   footer { padding: 40px 0 56px; border-top: 1px solid var(--line); color: var(--faint); font-size: 13px; }
   footer p { margin: 0 0 6px; }
 </style>
@@ -151,19 +169,21 @@
       <a href="#features">功能</a>
       <a href="#start">快速开始</a>
       <a href="#roadmap">进度</a>
+      <a href="#download">下载</a>
       <a class="gh" href="https://github.com/GuqiGG/C2U">GitHub</a>
     </nav>
   </div>
 </header>
 
 <div class="hero">
-  <img class="bg" src="assets/storm-flood.jpg" alt="C2U 导出画面：Mirage 暴雨积水，第一人称手持手枪">
+  <video class="bg" id="hero-video" data-parallax="0.35" src="assets/clip.mp4" poster="assets/clip-poster.jpg" muted loop playsinline preload="auto" aria-label="C2U 导出片段：Mirage 暴雨，第一人称"></video>
   <div class="wrap">
     <div class="eyebrow">CS2 Demo → Unreal Engine 5</div>
     <h1>把 CS2 录像，<br>放进虚幻引擎 5 里重新拍一遍。</h1>
     <p class="lede">C2U 读取 Counter-Strike 2 的 <code>.dem</code> 录像，从你本机的 CS2 导出原版地图、角色和武器，在 UE5 中按 tick 回放整场比赛，再用 Lumen、硬件光追、真实昼夜和 Niagara 暴雨渲染成视频。</p>
     <div class="cta">
-      <a class="btn primary" href="https://github.com/GuqiGG/C2U">查看源码</a>
+      <a class="btn primary" href="#download">下载</a>
+      <a class="btn" href="https://github.com/GuqiGG/C2U">查看源码</a>
       <a class="btn" href="#start">快速开始</a>
     </div>
     <span class="status-pill">早期开发中 · Windows · UE 5.8</span>
@@ -195,6 +215,14 @@
       </div>
     </div>
   </section>
+
+  <div class="band">
+    <img data-parallax="0.15" src="assets/night-rain.jpg" alt="夜间暴雨，灯光倒映在积水里" loading="lazy">
+    <div class="wrap">
+      <h2>开暴雨，自动入夜。</h2>
+      <p>Niagara 雨幕只落在露天处，地图自带的灯具倒映在积水里，选手走过会留下波纹。</p>
+    </div>
+  </div>
 
   <section id="features">
     <div class="wrap">
@@ -285,6 +313,30 @@ powershell -ExecutionPolicy Bypass -File scripts/play.ps1 -Demo path\to\match.de
       </div>
     </div>
   </section>
+  <section id="download">
+    <div class="wrap">
+      <h2>下载</h2>
+      <p class="sub">目前只有源码：需要 Windows、UE 5.8、Rust 和本机安装的 CS2。不用装 UE5 的独立安装包还在做。</p>
+      <div class="dl">
+        <div class="card">
+          <span class="k">SOURCE</span><h3>源码压缩包</h3>
+          <p>main 分支的最新代码，解压后按“快速开始”运行 <code>play.bat</code>。</p>
+          <a class="btn primary" href="https://github.com/GuqiGG/C2U/archive/refs/heads/main.zip">下载 ZIP</a>
+        </div>
+        <div class="card">
+          <span class="k">GIT</span><h3>克隆仓库</h3>
+          <p>方便以后 <code>git pull</code> 更新。</p>
+          <code class="inline">git clone https://github.com/GuqiGG/C2U.git</code>
+          <a class="btn" href="https://github.com/GuqiGG/C2U">打开 GitHub</a>
+        </div>
+        <div class="card">
+          <span class="k">INSTALLER</span><h3>C2U-Setup.exe</h3>
+          <p>打包好的桌面程序，不需要安装 UE5。还没发布，发布后会出现在 GitHub Releases。</p>
+          <a class="btn disabled" href="https://github.com/GuqiGG/C2U/releases" aria-disabled="true">即将推出</a>
+        </div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <footer>
@@ -295,5 +347,45 @@ powershell -ExecutionPolicy Bypass -File scripts/play.ps1 -Demo path\to\match.de
   </div>
 </footer>
 
+<script>
+  // Parallax: layers marked data-parallax move at that fraction of the scroll, relative to
+  // their own frame. Off for people who prefer reduced motion.
+  (() => {
+    const layers = [...document.querySelectorAll('[data-parallax]')];
+    const still = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let queued = false;
+    const update = () => {
+      queued = false;
+      const view = window.innerHeight;
+      for (const img of layers) {
+        if (still.matches) { img.style.transform = ''; continue; }
+        const frame = img.parentElement.getBoundingClientRect();
+        if (frame.bottom < 0 || frame.top > view) continue;
+        // 0 when the frame is centred in the window.
+        const offset = (frame.top + frame.height / 2) - view / 2;
+        img.style.transform = `translate3d(0, ${(-offset * Number(img.dataset.parallax)).toFixed(1)}px, 0)`;
+      }
+    };
+    const request = () => { if (!queued) { queued = true; requestAnimationFrame(update); } };
+    addEventListener('scroll', request, { passive: true });
+    addEventListener('resize', request);
+    update();
+  })();
+
+  // The top video plays while the page is scrolling and stops as soon as scrolling stops.
+  (() => {
+    const video = document.getElementById('hero-video');
+    if (!video) return;
+    let idle = 0;
+    const scrolling = () => {
+      if (video.paused) video.play().catch(() => {});
+      clearTimeout(idle);
+      idle = setTimeout(() => video.pause(), 160);
+    };
+    addEventListener('scroll', scrolling, { passive: true });
+    addEventListener('wheel', scrolling, { passive: true });
+    addEventListener('touchmove', scrolling, { passive: true });
+  })();
+</script>
 </body>
 </html>

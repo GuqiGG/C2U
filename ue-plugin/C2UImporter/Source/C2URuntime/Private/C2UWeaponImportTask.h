@@ -12,6 +12,7 @@
 class UglTFRuntimeAsset;
 class USkeletalMesh;
 class UStaticMesh;
+class FglTFRuntimeParser;
 struct FAsyncWeaponImport;
 
 UCLASS(Transient)
@@ -20,8 +21,8 @@ class UC2UWeaponImportTask : public UObject
 	GENERATED_BODY()
 
 public:
-	// Loads the next mesh, or publishes the finished model.
-	void Step();
+	// Reads and prepares the model off-thread before beginning the mesh pipeline.
+	static void PumpQueue();
 
 	UFUNCTION()
 	void OnSkeletalMesh(USkeletalMesh* Mesh);
@@ -39,6 +40,9 @@ public:
 	TSharedPtr<FAsyncWeaponImport> State;
 
 private:
+	void Start();
+	void BeginMeshes(TSharedPtr<FglTFRuntimeParser> Parser);
+	void Step();
 	void Received(UObject* Mesh);
 	void Finish();
 };

@@ -1,295 +1,337 @@
 #include "C2UReplayTimeline.h"
+
 #include "C2UGameMode.h"
 #include "C2UPlayerController.h"
 #include "C2UReplayActor.h"
-#include "C2USceneFile.h"
-#include "C2UUiStyle.h"
-#include "Widgets/Input/SComboButton.h"
-#include "Framework/MultiBox/MultiBoxBuilder.h"
+#include "Containers/StringConv.h"
 #include "Engine/World.h"
-#include "Brushes/SlateRoundedBoxBrush.h"
-#include "Rendering/DrawElements.h"
-#include "Styling/CoreStyle.h"
-#include "Widgets/Layout/SBackgroundBlur.h"
-#include "Widgets/Layout/SBorder.h"
-#include "Widgets/Layout/SBox.h"
-#include "Widgets/Input/SButton.h"
-#include "Widgets/Text/STextBlock.h"
-#include "Widgets/SBoxPanel.h"
-#include "Widgets/SLeafWidget.h"
-#include "Framework/Application/SlateApplication.h"
+#include "imgui.h"
+
+#include <cstdio>
 
 namespace
 {
-FString Timecode(double Tick, const C2U::FScene& Scene)
+FString FormatDuration(double Seconds)
 {
-	const int32 Seconds = FMath::Max(0, FMath::FloorToInt32((Tick - Scene.Meta.FirstTick) / FMath::Max(1.f, Scene.Meta.TickRate)));
-	return FString::Printf(TEXT("%02d:%02d"), Seconds / 60, Seconds % 60);
+	const int32 Whole = FMath::FloorToInt32(FMath::Max(0.0, Seconds));
+	return FString::Printf(TEXT("%02d:%02d"), Whole / 60, Whole % 60);
 }
 
-class SRoundTrack final : public SLeafWidget
+FString Timecode(double Tick, const C2U::FScene& Scene)
 {
-public:
-	SLATE_BEGIN_ARGS(SRoundTrack) {}
-		SLATE_ARGUMENT(TWeakObjectPtr<AC2UPlayerController>, Controller)
-		SLATE_ATTRIBUTE(TOptional<double>, Start)
-		SLATE_ATTRIBUTE(TOptional<double>, End)
-	SLATE_END_ARGS()
-	void Construct(const FArguments& Args) { Controller = Args._Controller; Start = Args._Start; End = Args._End; }
-	virtual bool ComputeVolatility() const override { return true; }
-	virtual FVector2D ComputeDesiredSize(float) const override { return FVector2D(100, 34); }
-	virtual int32 OnPaint(const FPaintArgs&, const FGeometry& G, const FSlateRect&, FSlateWindowElementList& Draw,
-		int32 Layer, const FWidgetStyle&, bool) const override
+	return FormatDuration((Tick - Scene.Meta.FirstTick) / FMath::Max(1.f, Scene.Meta.TickRate));
+}
+}
+
+FC2UReplayTimeline::~FC2UReplayTimeline()
+{
+	FinishScrubbing();
+}
+
+void FC2UReplayTimeline::FinishScrubbing()
+{
+	AC2UReplayActor* Replay = ScrubReplay.Get();
+	ScrubReplay.Reset();
+	if (Replay)
 	{
-		const auto* Replay = Controller.IsValid() ? Controller->Replay() : nullptr;
-		const auto* Scene = Replay ? Replay->GetScene() : nullptr;
-		if (!Scene) { return Layer; }
-		if (IndexedReplay.Get() != Replay)
+		Replay->SetScrubbing(false);
+	}
+}
+
+void FC2UReplayTimeline::DrawTrack(AC2UReplayActor& Replay, const C2U::FScene& Scene, bool bInteractive)
+{
+	const float LabelHeight = ImGui::GetTextLineHeight();
+	const float Height = LabelHeight * 2.f;
+	const float Width = FMath::Max(1.f, ImGui::GetContentRegionAvail().x);
+	const float Inset = FMath::Min(4.f, Width * 0.25f);
+	const ImVec2 Origin = ImGui::GetCursorScreenPos();
+	const float TrackWidth = Width - 2.f * Inset;
+	const double FirstTick = Scene.Meta.FirstTick;
+	const double LastTick = Scene.Meta.LastTick;
+	const double Duration = FMath::Max(1., LastTick - FirstTick);
+	const auto TickToX = [&](double Tick)
+	{
+		return Origin.x + Inset + TrackWidth * float(FMath::Clamp((Tick - FirstTick) / Duration, 0., 1.));
+	};
+
+	if (bInteractive)
+	{
+		ImGui::InvisibleButton("##RoundTrack", ImVec2(Width, Height));
+		if (ImGui::IsItemActivated() && ImGui::IsMouseDown(ImGuiMouseButton_Left))
 		{
-			IndexedReplay = Replay;
-			Rounds.Reset();
-			for (const auto& E : Scene->Events)
+			Replay.SetPlaying(false);
+			Replay.SetScrubbing(true);
+			ScrubReplay = &Replay;
+		}
+
+		const bool bDragging = ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+		const ImVec2 Mouse = ImGui::GetMousePos();
+		if (ScrubReplay.Get() == &Replay)
+		{
+			if ((bDragging || ImGui::IsMouseReleased(ImGuiMouseButton_Left)) && ImGui::IsMousePosValid(&Mouse))
 			{
-				if (E.Name == "round_start" && E.Tick >= Scene->Meta.FirstTick && E.Tick <= Scene->Meta.LastTick && (Rounds.IsEmpty() || E.Tick > Rounds.Last()))
+				const double Fraction = FMath::Clamp((double(Mouse.x) - TickToX(FirstTick)) / TrackWidth, 0., 1.);
+				const double Tick = FMath::RoundToDouble(FMath::Lerp(FirstTick, LastTick, Fraction));
+				if (Tick != Replay.GetPlaybackTick())
 				{
-					Rounds.Add(E.Tick);
+					Replay.SetPlaybackTick(Tick);
+				}
+			}
+			if (!bDragging)
+			{
+				FinishScrubbing();
+			}
+		}
+	}
+	else
+	{
+		ImGui::Dummy(ImVec2(Width, Height));
+	}
+
+	ImDrawList* Draw = ImGui::GetWindowDrawList();
+	const float TrackCenter = Origin.y + LabelHeight * 1.5f;
+	const float TrackHalfHeight = LabelHeight * 0.19f;
+	const ImU32 Accent = ImGui::GetColorU32(ImGuiCol_SliderGrabActive);
+	const ImU32 Warm = IM_COL32(245, 194, 107, 255);
+	const double Now = Replay.GetPlaybackTick();
+	Draw->AddRectFilled(ImVec2(TickToX(FirstTick), TrackCenter - TrackHalfHeight),
+		ImVec2(Origin.x + Width - Inset, TrackCenter + TrackHalfHeight), ImGui::GetColorU32(ImGuiCol_FrameBg));
+
+	for (int32 Index = 0; Index < Rounds.Num(); ++Index)
+	{
+		const bool bHasNext = Rounds.IsValidIndex(Index + 1);
+		const double NextTick = bHasNext ? Rounds[Index + 1] : LastTick;
+		const bool bCurrent = Now >= Rounds[Index] && (!bHasNext || Now < NextTick);
+		const float Left = TickToX(Rounds[Index]);
+		const float Right = TickToX(NextTick);
+		const ImU32 SegmentColor = bCurrent ? Accent : IM_COL32(255, 255, 255, 72);
+		Draw->AddRectFilled(ImVec2(Left, TrackCenter - TrackHalfHeight),
+			ImVec2(FMath::Max(Left + 1.f, Right - 2.f), TrackCenter + TrackHalfHeight), SegmentColor);
+
+		char Label[16];
+		std::snprintf(Label, sizeof(Label), "%d", Index + 1);
+		if (Right - Left >= ImGui::CalcTextSize(Label).x + 4.f)
+		{
+			Draw->AddText(ImVec2(Left + 1.f, Origin.y), bCurrent ? Accent : ImGui::GetColorU32(ImGuiCol_TextDisabled), Label);
+		}
+	}
+
+	if (Start.IsSet() && End.IsSet())
+	{
+		Draw->AddRectFilled(ImVec2(TickToX(FMath::Min(*Start, *End)), TrackCenter - TrackHalfHeight - 2.f),
+			ImVec2(TickToX(FMath::Max(*Start, *End)), TrackCenter + TrackHalfHeight + 2.f), IM_COL32(245, 194, 107, 114));
+	}
+	const auto DrawMarker = [&](double Tick, ImU32 Color, float Thickness)
+	{
+		const float X = TickToX(Tick);
+		Draw->AddLine(ImVec2(X, Origin.y + LabelHeight), ImVec2(X, Origin.y + Height), Color, Thickness);
+	};
+	if (Start.IsSet()) { DrawMarker(*Start, Accent, 2.f); }
+	if (End.IsSet()) { DrawMarker(*End, Warm, 2.f); }
+	DrawMarker(Now, ImGui::GetColorU32(ImGuiCol_Text), 3.f);
+}
+
+void FC2UReplayTimeline::Draw(AC2UPlayerController& PC)
+{
+	AC2UReplayActor* Replay = PC.Replay();
+	const C2U::FScene* Scene = Replay ? Replay->GetScene() : nullptr;
+	const bool bPanelOpen = PC.IsPanelOpen();
+	UWorld* World = PC.GetWorld();
+	AC2UGameMode* Mode = World ? World->GetAuthGameMode<AC2UGameMode>() : nullptr;
+	if (IndexedReplay.Get() != Replay || IndexedScene != Scene)
+	{
+		FinishScrubbing();
+		IndexedReplay = Replay;
+		IndexedScene = Scene;
+		Rounds.Reset();
+		Start.Reset();
+		End.Reset();
+		RenderPlayer = INDEX_NONE;
+		if (Scene)
+		{
+			for (const auto& Event : Scene->Events)
+			{
+				if (Event.Name == "round_start" && Event.Tick >= Scene->Meta.FirstTick && Event.Tick <= Scene->Meta.LastTick
+					&& (Rounds.IsEmpty() || Event.Tick > Rounds.Last()))
+				{
+					Rounds.Add(Event.Tick);
 				}
 			}
 		}
-		const float W = FMath::Max(1.f, float(G.GetLocalSize().X) - 8.f);
-		const double Duration = FMath::Max(1., double(Scene->Meta.LastTick) - Scene->Meta.FirstTick);
-		const auto X = [&](double Tick) { return 4.f + W * float(FMath::Clamp((Tick - Scene->Meta.FirstTick) / Duration, 0., 1.)); };
-		const auto Rect = [&](int32 Z, float L, float T, float Width, float H, const FLinearColor& Color)
+	}
+	if (!bPanelOpen || !Scene)
+	{
+		FinishScrubbing();
+	}
+	if (!Scene)
+	{
+		if (Mode && !Mode->GetClipRenderStatus().IsEmpty())
 		{
-			FSlateDrawElement::MakeBox(Draw, Z, G.ToPaintGeometry(FVector2f(FMath::Max(0.f, Width), H), FSlateLayoutTransform(FVector2f(L, T))),
-				FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")), ESlateDrawEffect::None, Color);
-		};
-		Rect(Layer, 4.f, 19.f, W, 6.f, FLinearColor(1.f,1.f,1.f,.10f));
-		const double Now = Replay->GetPlaybackTick();
-		const FSlateFontInfo Font = C2UUi::Font(9);
-		float LabelEdge = 0.f;
-		for (int32 I = 0; I < Rounds.Num(); ++I)
-		{
-			const float Left = X(Rounds[I]);
-			const float Right = X(Rounds.IsValidIndex(I + 1) ? Rounds[I + 1] : Scene->Meta.LastTick);
-			const bool bCurrent = Now >= Rounds[I] && (!Rounds.IsValidIndex(I + 1) || Now < Rounds[I + 1]);
-			Rect(Layer + 1, Left, 19.f, FMath::Max(0.f, Right - Left - 2.f), 6.f, bCurrent ? FLinearColor(.47f,.86f,.82f,.85f) : FLinearColor(1.f,1.f,1.f,.22f));
-			if (Left >= LabelEdge && Right - Left >= 16.f)
+			const FTCHARToUTF8 Status(*Mode->GetClipRenderStatus());
+			if (const TOptional<float> Progress = Mode->GetClipProgress(); Mode->IsClipRenderBusy() && Progress.IsSet())
 			{
-				FSlateDrawElement::MakeText(Draw, Layer + 2, G.ToPaintGeometry(FVector2f(FMath::Max(16.f, Right-Left), 16.f), FSlateLayoutTransform(FVector2f(Left + 1.f, 1.f))),
-					FString::Printf(TEXT("%d"), I+1), Font, ESlateDrawEffect::None, bCurrent ? C2UUi::Accent : C2UUi::Faint);
-				LabelEdge = Left + 18.f;
+				ImGui::ProgressBar(*Progress, ImVec2(-1.f, 0.f), Status.Get());
+			}
+			else
+			{
+				ImGui::TextUnformatted(Status.Get());
 			}
 		}
-		const auto A = Start.Get({});
-		const auto B = End.Get({});
-		if (A && B) { Rect(Layer + 2, X(FMath::Min(*A,*B)), 17.f, FMath::Abs(X(*B)-X(*A)), 10.f, FLinearColor(.96f,.76f,.42f,.45f)); }
-		if (A) { Rect(Layer + 3, X(*A)-1.f, 13.f, 2.f, 18.f, C2UUi::Accent); }
-		if (B) { Rect(Layer + 3, X(*B)-1.f, 13.f, 2.f, 18.f, C2UUi::Warm); }
-		Rect(Layer + 4, X(Now)-1.5f, 12.f, 3.f, 20.f, FLinearColor::White);
-		return Layer + 4;
-	}
-	virtual FReply OnMouseButtonDown(const FGeometry& G, const FPointerEvent& E) override
-	{
-		if (E.GetEffectingButton() != EKeys::LeftMouseButton || !Seek(G,E)) { return FReply::Unhandled(); }
-		if (auto* Replay = Controller.IsValid() ? Controller->Replay() : nullptr) { Replay->SetScrubbing(true); }
-		return FReply::Handled().CaptureMouse(SharedThis(this));
-	}
-	virtual FReply OnMouseMove(const FGeometry& G, const FPointerEvent& E) override
-	{
-		return HasMouseCapture() && Seek(G,E) ? FReply::Handled() : FReply::Unhandled();
-	}
-	virtual FReply OnMouseButtonUp(const FGeometry& G, const FPointerEvent& E) override
-	{
-		if (!HasMouseCapture() || E.GetEffectingButton() != EKeys::LeftMouseButton) { return FReply::Unhandled(); }
-		Seek(G,E);
-		if (auto* Replay = Controller.IsValid() ? Controller->Replay() : nullptr) { Replay->SetScrubbing(false); }
-		return FReply::Handled().ReleaseMouseCapture();
-	}
-	virtual void OnMouseCaptureLost(const FCaptureLostEvent& Event) override
-	{
-		if (auto* Replay = Controller.IsValid() ? Controller->Replay() : nullptr) { Replay->SetScrubbing(false); }
-	}
-private:
-	bool Seek(const FGeometry& G, const FPointerEvent& E)
-	{
-		auto* Replay = Controller.IsValid() ? Controller->Replay() : nullptr;
-		const auto* Scene = Replay ? Replay->GetScene() : nullptr;
-		if (!Scene) { return false; }
-		const double Fraction = FMath::Clamp((G.AbsoluteToLocal(E.GetScreenSpacePosition()).X - 4.) / FMath::Max(1., G.GetLocalSize().X - 8.), 0., 1.);
-		const double Tick = FMath::RoundToDouble(FMath::Lerp(double(Scene->Meta.FirstTick), double(Scene->Meta.LastTick), Fraction));
-		Replay->SetPlaying(false);
-		if (Tick != Replay->GetPlaybackTick()) { Replay->SetPlaybackTick(Tick); }
-		return true;
-	}
-	TWeakObjectPtr<AC2UPlayerController> Controller;
-	mutable TWeakObjectPtr<const AC2UReplayActor> IndexedReplay;
-	mutable TArray<int32> Rounds;
-	TAttribute<TOptional<double>> Start, End;
-};
-}
-
-void SC2UReplayTimeline::Construct(const FArguments& Args)
-{
-	Controller = Args._Controller;
-	const auto Replay = [this]() { return Controller.IsValid() ? Controller->Replay() : nullptr; };
-	const auto Mode = [this]() -> AC2UGameMode* { return Controller.IsValid() && Controller->GetWorld() ? Controller->GetWorld()->GetAuthGameMode<AC2UGameMode>() : nullptr; };
-	const auto CurrentSelection = [this, Replay]() { const auto* R = Replay(); return R && SelectionReplay.Get() == R && SelectionScene == R->GetScene(); };
-	const auto Mark = [this, Replay, CurrentSelection](bool bStart)
-	{
-		if (auto* R = Replay(); R && R->GetScene())
+		else
 		{
-			if (!CurrentSelection()) { Start.Reset(); End.Reset(); SelectionReplay = R; SelectionScene = R->GetScene(); }
-			(bStart ? Start : End) = R->GetPlaybackTick();
+			ImGui::TextUnformatted(TCHAR_TO_UTF8(TEXT("未加载录像")));
 		}
-		return FReply::Handled();
-	};
-	const auto MarkLabel = [this, Replay, CurrentSelection](bool bStart)
-	{
-		const auto& Value = bStart ? Start : End;
-		const FString Label = CurrentSelection() && Value ? Timecode(*Value, *Replay()->GetScene()) : TEXT("--:--");
-		return FText::FromString((bStart ? FString(TEXT("起点  ")) : FString(TEXT("终点  "))) + Label);
-	};
-	const auto SelectedPlayer = [this, Replay]() -> int32
-	{
-		const auto* R = Replay();
-		return R && PickerReplay.Get() == R ? RenderPlayer : INDEX_NONE;
-	};
-	using namespace C2UUi;
-	const auto HasScene = TAttribute<bool>::CreateLambda([Replay] { return Replay() && Replay()->GetScene(); });
-	const auto PanelOpen = [this] { return Controller.IsValid() && Controller->IsPanelOpen(); };
-	const auto Seek = [Mode](int32 Direction)
-	{
-		return FOnClicked::CreateLambda([Mode, Direction] { if (auto* M = Mode()) M->SeekRound(Direction); return FReply::Handled(); });
-	};
-	const auto Speed = [Replay](float Rate)
-	{
-		// The current rate is drawn in the accent colour.
-		return SNew(SButton).ButtonStyle(&ButtonStyle())
-			.ContentPadding(FMargin(9, 5)).IsFocusable(false).IsEnabled_Lambda([Replay] { return Replay() && Replay()->GetScene(); })
-			.OnClicked_Lambda([Replay, Rate] { if (auto* R = Replay()) R->PlaybackRate = Rate; return FReply::Handled(); })
-			[
-				SNew(STextBlock).Font(Font(10, EWeight::Bold)).Text(FText::FromString(FString::Printf(TEXT("%g×"), Rate)))
-				.ColorAndOpacity_Lambda([Replay, Rate] { const auto* R = Replay(); return FSlateColor(R && FMath::IsNearlyEqual(R->PlaybackRate, Rate) ? Accent : Muted); })
-			];
-	};
-	const auto Round = TAttribute<FText>::CreateLambda([Mode]
-	{
-		int32 Number = 0;
-		double Seconds = 0.0;
-		if (const auto* M = Mode()) M->GetRoundTime(Number, Seconds);
-		return FText::FromString(Number > 0 ? FString::Printf(TEXT("第 %d 回合 · %s"), Number, *Duration(Seconds)) : FString(TEXT("回合 —")));
-	});
-	const auto Time = TAttribute<FText>::CreateLambda([Replay]
-	{
-		const auto* R = Replay();
-		const auto* S = R ? R->GetScene() : nullptr;
-		return S ? FText::FromString(Timecode(R->GetPlaybackTick(), *S) + TEXT("  /  ") + Timecode(S->Meta.LastTick, *S)) : FText::FromString(TEXT("未加载录像"));
-	});
+		return;
+	}
 
-	ChildSlot
-	[
-		Glass(SNew(SVerticalBox)
-			// Transport.
-			+ SVerticalBox::Slot().AutoHeight()
-			[
-				SNew(SHorizontalBox)
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 6, 0)
-				[Button(TEXT("◀ 上一回合"), Seek(-1), HasScene)]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 6, 0)
-				[
-					SNew(SBox).WidthOverride(84)
-					[
-						Button(TAttribute<FText>::CreateLambda([Replay] { return FText::FromString(Replay() && Replay()->IsPlaying() ? TEXT("暂停") : TEXT("播放")); }),
-							FOnClicked::CreateLambda([Replay] { if (auto* R = Replay()) R->SetPlaying(!R->IsPlaying()); return FReply::Handled(); }), HasScene, true)
-					]
-				]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 18, 0)
-				[Button(TEXT("下一回合 ▶"), Seek(1), HasScene)]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 18, 0)[Label(Round, 13, Ink, EWeight::Bold)]
-				+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)[Label(Time, 12, Muted)]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0)[Label(TEXT("速度"), 10, Faint)]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 3, 0)[Speed(0.25f)]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 3, 0)[Speed(0.5f)]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 3, 0)[Speed(1.f)]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 3, 0)[Speed(2.f)]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[Speed(4.f)]
-			]
-			// Rounds and the playhead (click or drag to seek).
-			+ SVerticalBox::Slot().AutoHeight().Padding(0, 8, 0, 0)
-			[
-				SNew(SRoundTrack).Controller(Controller)
-				.Start_Lambda([this, CurrentSelection] { return CurrentSelection() ? Start : TOptional<double>(); })
-				.End_Lambda([this, CurrentSelection] { return CurrentSelection() ? End : TOptional<double>(); })
-			]
-			// Clip export (with the panel open).
-			+ SVerticalBox::Slot().AutoHeight().Padding(0, 8, 0, 0)
-			[
-				SNew(SHorizontalBox).Visibility_Lambda([PanelOpen] { return PanelOpen() ? EVisibility::SelfHitTestInvisible : EVisibility::Collapsed; })
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 12, 0)[Label(TEXT("导出片段"), 11, Faint, EWeight::Bold)]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 6, 0)
-				[Button(TAttribute<FText>::CreateLambda([MarkLabel] { return MarkLabel(true); }), FOnClicked::CreateLambda([Mark] { return Mark(true); }), HasScene, false, FText::FromString(TEXT("把当前时间设为片段起点")))]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 6, 0)
-				[Button(TAttribute<FText>::CreateLambda([MarkLabel] { return MarkLabel(false); }), FOnClicked::CreateLambda([Mark] { return Mark(false); }), HasScene, false, FText::FromString(TEXT("把当前时间设为片段终点")))]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 6, 0)
-				[
-					SNew(SComboButton).ComboButtonStyle(&ComboStyle()).IsFocusable(false).HasDownArrow(true)
-					.IsEnabled_Lambda([Replay] { return Replay() && Replay()->GetScene(); })
-					.OnGetMenuContent_Lambda([this, Replay]() -> TSharedRef<SWidget>
-					{
-						TSharedRef<SVerticalBox> List = SNew(SVerticalBox);
-						auto* R = Replay();
-						if (const auto* Scene = R ? R->GetScene() : nullptr)
-						{
-							for (size_t I = 0; I < Scene->Players.size(); ++I)
-							{
-								List->AddSlot().AutoHeight()
-								[
-									SNew(SButton).ButtonStyle(&ButtonStyle()).ContentPadding(FMargin(12, 6)).IsFocusable(false)
-									.OnClicked_Lambda([this, Owner = TWeakObjectPtr<AC2UReplayActor>(R), I]
-									{
-										PickerReplay = Owner;
-										RenderPlayer = static_cast<int32>(I);
-										FSlateApplication::Get().DismissAllMenus();
-										return FReply::Handled();
-									})
-									[SNew(STextBlock).Font(Font(11)).Text(FText::FromString(FString::Printf(TEXT("%d  %s"), int32(I) + 1, *C2U::ToFString(Scene->Players[I].Name))))]
-								];
-							}
-						}
-						return SNew(SBox).MinDesiredWidth(200.f).Padding(4)[List];
-					})
-					.ButtonContent()
-					[
-						SNew(SBox).WidthOverride(120)
-						[
-							SNew(STextBlock).Font(Font(11)).OverflowPolicy(ETextOverflowPolicy::Ellipsis).Text_Lambda([Replay, SelectedPlayer]
-							{
-								const int32 Index = SelectedPlayer();
-								return FText::FromString(Index >= 0 ? C2U::ToFString(Replay()->GetScene()->Players[Index].Name) : FString(TEXT("选择玩家视角")));
-							})
-						]
-					]
-				]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 12, 0)
-				[
-					Button(TEXT("导出 MP4"), FOnClicked::CreateLambda([this, Mode, CurrentSelection, SelectedPlayer]
-					{
-						if (CurrentSelection() && Start && End && *End > *Start && Mode())
-						{
-							Mode()->RenderClip(*Start, *End, SelectedPlayer());
-						}
-						return FReply::Handled();
-					}), TAttribute<bool>::CreateLambda([this, CurrentSelection, Mode, SelectedPlayer]
-					{
-						return SelectedPlayer() >= 0 && CurrentSelection() && Start && End && *End > *Start && Mode() && !Mode()->IsClipRenderBusy();
-					}), true)
-				]
-				+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
-				[
-					SNew(STextBlock).Font(Font(10)).ColorAndOpacity(Muted).OverflowPolicy(ETextOverflowPolicy::Ellipsis)
-					.Text_Lambda([Mode] { auto* M = Mode(); return M ? FText::FromString(M->GetClipRenderStatus()) : FText::GetEmpty(); })
-				]
-			], FMargin(18, 12), 14.f)
-	];
+	ImGui::PushID(this);
+	ImGui::BeginDisabled(!bPanelOpen);
+	if (ImGui::Button(TCHAR_TO_UTF8(TEXT("上一回合"))) && Mode) { Mode->SeekRound(-1); }
+	ImGui::SameLine();
+	const TCHAR* PlayLabel = Replay->IsPlaying() ? TEXT("暂停###Playback") : TEXT("播放###Playback");
+	if (ImGui::Button(TCHAR_TO_UTF8(PlayLabel))) { Replay->SetPlaying(!Replay->IsPlaying()); }
+	ImGui::SameLine();
+	if (ImGui::Button(TCHAR_TO_UTF8(TEXT("下一回合"))) && Mode) { Mode->SeekRound(1); }
+	ImGui::SameLine();
+	ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5.5f);
+	const FString RateLabel = FString::Printf(TEXT("%g×"), Replay->PlaybackRate);
+	if (ImGui::BeginCombo("##PlaybackRate", TCHAR_TO_UTF8(*RateLabel)))
+	{
+		for (float Rate : {0.25f, 0.5f, 1.f, 2.f, 4.f})
+		{
+			const FString Label = FString::Printf(TEXT("%g×"), Rate);
+			const bool bSelected = FMath::IsNearlyEqual(Replay->PlaybackRate, Rate);
+			if (ImGui::Selectable(TCHAR_TO_UTF8(*Label), bSelected)) { Replay->PlaybackRate = Rate; }
+			if (bSelected) { ImGui::SetItemDefaultFocus(); }
+		}
+		ImGui::EndCombo();
+	}
+	ImGui::SetItemTooltip("%s", TCHAR_TO_UTF8(TEXT("播放速度")));
+	ImGui::EndDisabled();
+
+	int32 RoundNumber = 0;
+	double RoundSeconds = 0.;
+	if (Mode) { Mode->GetRoundTime(RoundNumber, RoundSeconds); }
+	const FString Round = RoundNumber > 0
+		? FString::Printf(TEXT("第 %d 回合 · %s"), RoundNumber, *FormatDuration(RoundSeconds))
+		: FString(TEXT("回合 —"));
+	const FString Time = Round + TEXT("    ") + Timecode(Replay->GetPlaybackTick(), *Scene)
+		+ TEXT(" / ") + Timecode(Scene->Meta.LastTick, *Scene);
+	const FTCHARToUTF8 Utf8Time(*Time);
+	const float TimeWidth = ImGui::CalcTextSize(Utf8Time.Get()).x;
+	const float RowRight = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+	if (RowRight - TimeWidth >= ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x)
+	{
+		ImGui::SameLine();
+		ImGui::SetCursorScreenPos(ImVec2(RowRight - TimeWidth, ImGui::GetCursorScreenPos().y));
+		ImGui::AlignTextToFramePadding();
+	}
+	ImGui::TextUnformatted(Utf8Time.Get());
+	DrawTrack(*Replay, *Scene, bPanelOpen);
+
+	if (bPanelOpen)
+	{
+		const FString StartLabel = TEXT("起点  ") + (Start.IsSet() ? Timecode(*Start, *Scene) : FString(TEXT("--:--"))) + TEXT("###ClipStart");
+		if (ImGui::Button(TCHAR_TO_UTF8(*StartLabel))) { Start = Replay->GetPlaybackTick(); }
+		ImGui::SetItemTooltip("%s", TCHAR_TO_UTF8(TEXT("把当前时间设为片段起点")));
+		ImGui::SameLine();
+		const FString EndLabel = TEXT("终点  ") + (End.IsSet() ? Timecode(*End, *Scene) : FString(TEXT("--:--"))) + TEXT("###ClipEnd");
+		if (ImGui::Button(TCHAR_TO_UTF8(*EndLabel))) { End = Replay->GetPlaybackTick(); }
+		ImGui::SetItemTooltip("%s", TCHAR_TO_UTF8(TEXT("把当前时间设为片段终点")));
+		ImGui::SameLine();
+		const bool bHasPlayer = RenderPlayer >= 0 && static_cast<size_t>(RenderPlayer) < Scene->Players.size();
+		const char* PlayerName = bHasPlayer ? Scene->Players[RenderPlayer].Name.c_str() : nullptr;
+		ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12.f);
+		if (ImGui::BeginCombo("##ClipPlayer", PlayerName ? PlayerName : TCHAR_TO_UTF8(TEXT("选择玩家视角")), ImGuiComboFlags_HeightLarge))
+		{
+			for (size_t Index = 0; Index < Scene->Players.size(); ++Index)
+			{
+				const int32 PlayerIndex = static_cast<int32>(Index);
+				ImGui::PushID(PlayerIndex);
+				const bool bSelected = RenderPlayer == PlayerIndex;
+				const FString Label = FString::Printf(TEXT("%d  %s"), PlayerIndex + 1, UTF8_TO_TCHAR(Scene->Players[Index].Name.c_str()));
+				if (ImGui::Selectable(TCHAR_TO_UTF8(*Label), bSelected)) { RenderPlayer = PlayerIndex; }
+				if (bSelected) { ImGui::SetItemDefaultFocus(); }
+				ImGui::PopID();
+			}
+			ImGui::EndCombo();
+		}
+		ImGui::SameLine();
+		ImGui::BeginDisabled(Mode && Mode->IsClipRenderBusy());
+		if (ImGui::Button(TCHAR_TO_UTF8(TEXT("导出设置")))) { ImGui::OpenPopup("ClipSettings"); }
+		if (ImGui::BeginPopup("ClipSettings"))
+		{
+			const char* ResolutionLabel = ExportSettings.Resolution.Y == 2160 ? "4K UHD" : nullptr;
+			const FString ResolutionText = FString::Printf(TEXT("%dp"), ExportSettings.Resolution.Y);
+			ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5.5f);
+			if (ImGui::BeginCombo("##ClipResolution", ResolutionLabel ? ResolutionLabel : TCHAR_TO_UTF8(*ResolutionText)))
+			{
+				const FIntPoint Resolutions[] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+				for (const FIntPoint& Resolution : Resolutions)
+				{
+					const FString Label = Resolution.Y == 2160 ? TEXT("4K UHD (3840×2160)") : FString::Printf(TEXT("%dp"), Resolution.Y);
+					const bool bSelected = ExportSettings.Resolution == Resolution;
+					if (ImGui::Selectable(TCHAR_TO_UTF8(*Label), bSelected)) { ExportSettings.Resolution = Resolution; }
+					if (bSelected) { ImGui::SetItemDefaultFocus(); }
+				}
+				ImGui::EndCombo();
+			}
+			ImGui::SetItemTooltip("%s", TCHAR_TO_UTF8(TEXT("导出分辨率")));
+			const FString FpsText = FString::Printf(TEXT("%d fps"), ExportSettings.Fps);
+			ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5.5f);
+			if (ImGui::BeginCombo("##ClipFps", TCHAR_TO_UTF8(*FpsText)))
+			{
+				for (int32 Fps : {24, 30, 48, 60, 90, 120})
+				{
+					const FString Label = FString::Printf(TEXT("%d fps"), Fps);
+					const bool bSelected = ExportSettings.Fps == Fps;
+					if (ImGui::Selectable(TCHAR_TO_UTF8(*Label), bSelected)) { ExportSettings.Fps = Fps; }
+					if (bSelected) { ImGui::SetItemDefaultFocus(); }
+				}
+				ImGui::EndCombo();
+			}
+			ImGui::SetItemTooltip("%s", TCHAR_TO_UTF8(TEXT("导出帧率")));
+			const auto BitrateLabel = [](int32 Mbps) -> FString
+			{
+				return Mbps == 0 ? TEXT("自动码率") : FString::Printf(TEXT("%d Mbps"), Mbps);
+			};
+			ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.f);
+			if (ImGui::BeginCombo("##ClipBitrate", TCHAR_TO_UTF8(*BitrateLabel(ExportSettings.BitrateMbps))))
+			{
+				for (int32 Mbps : {0, 8, 12, 20, 35, 50, 80, 120, 160, 200})
+				{
+					const bool bSelected = ExportSettings.BitrateMbps == Mbps;
+					if (ImGui::Selectable(TCHAR_TO_UTF8(*BitrateLabel(Mbps)), bSelected)) { ExportSettings.BitrateMbps = Mbps; }
+					if (bSelected) { ImGui::SetItemDefaultFocus(); }
+				}
+				ImGui::EndCombo();
+			}
+			ImGui::SetItemTooltip("%s", TCHAR_TO_UTF8(TEXT("目标视频码率；自动保留原画质设置")));
+			ImGui::Checkbox(TCHAR_TO_UTF8(TEXT("变速过场")), &ExportSettings.bStylized);
+			ImGui::EndPopup();
+		}
+		ImGui::EndDisabled();
+		ImGui::SameLine();
+		const bool bCanExport = Mode && !Mode->IsClipRenderBusy() && bHasPlayer && Start.IsSet() && End.IsSet() && *End > *Start;
+		ImGui::BeginDisabled(!bCanExport);
+		if (ImGui::Button(TCHAR_TO_UTF8(TEXT("导出 MP4")))) { Mode->RenderClip(*Start, *End, RenderPlayer, ExportSettings); }
+		ImGui::EndDisabled();
+
+		if (Mode && !Mode->GetClipRenderStatus().IsEmpty())
+		{
+			const FString& Status = Mode->GetClipRenderStatus();
+			const FTCHARToUTF8 Utf8Status(*Status);
+			const TOptional<float> Progress = Mode->GetClipProgress();
+			if (Mode->IsClipRenderBusy() && Progress.IsSet())
+			{
+				ImGui::ProgressBar(*Progress, ImVec2(-1.f, 0.f), Utf8Status.Get());
+			}
+			else
+			{
+				ImGui::TextUnformatted(Utf8Status.Get());
+			}
+			ImGui::SetItemTooltip("%s", Utf8Status.Get());
+		}
+	}
+	ImGui::PopID();
 }

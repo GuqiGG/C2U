@@ -5,7 +5,11 @@
 #include "C2UMapActor.h"
 #include "C2USceneData.h"
 #include "C2USceneFile.h"
+#include "AssetCompilingManager.h"
 #include "CollisionQueryParams.h"
+#include "DistanceFieldAtlas.h"
+#include "MeshCardBuild.h"
+#include "StaticMeshResources.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/StaticMesh.h"
@@ -47,12 +51,54 @@ bool FC2UNativeMapGenerate::RunTest(const FString& Parameters)
 	FNativeMapTestWorld TestWorld;
 	AC2UMapActor* Map = TestWorld.World->SpawnActor<AC2UMapActor>();
 	FString Error;
-	if (!Map->GenerateNativeMap(NativeMapTestPath(), Error))
+	const bool bReuse = FPlatformMisc::GetEnvironmentVariable(TEXT("C2U_NATIVE_MAP_REUSE")) == TEXT("1");
+	if (!Map->GenerateNativeMap(NativeMapTestPath(), Error, bReuse))
 	{
 		AddError(Error);
 		return false;
 	}
 	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FC2UNativeMapWarmLighting, "C2U.Native.Map.WarmLighting",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FC2UNativeMapWarmLighting::RunTest(const FString& Parameters)
+{
+	FNativeMapTestWorld TestWorld;
+	AC2UMapActor* Map = TestWorld.World->SpawnActor<AC2UMapActor>();
+	Map->bUseSwitchMemoryBudget = true;
+	FString Error;
+	const double Start = FPlatformTime::Seconds();
+	if (!Map->LoadMap(NativeMapTestPath(), Error))
+	{
+		AddError(Error);
+		return false;
+	}
+	if (!TestTrue(TEXT("Lighting is warmed for persistent native mesh packages"), Map->IsUsingNativeMap())
+		|| !TestTrue(TEXT("Distance field and mesh card builders are available"), GDistanceFieldAsyncQueue && GCardRepresentationAsyncQueue))
+	{
+		return false;
+	}
+	FAssetCompilingManager::Get().FinishAllCompilation();
+	GDistanceFieldAsyncQueue->BlockUntilAllBuildsComplete();
+	GCardRepresentationAsyncQueue->BlockUntilAllBuildsComplete();
+	TSet<const UStaticMesh*> Meshes;
+	int32 Fields = 0, Cards = 0;
+	for (const UStaticMeshComponent* Component : TInlineComponentArray<UStaticMeshComponent*>(Map))
+	{
+		const UStaticMesh* Mesh = Component->GetStaticMesh();
+		if (!Mesh || Meshes.Contains(Mesh)) { continue; }
+		Meshes.Add(Mesh);
+		const FStaticMeshRenderData* Data = Mesh->GetRenderData();
+		if (!Data || !Data->LODResources.IsValidIndex(0)) { continue; }
+		const FStaticMeshLODResources& Lod = Data->LODResources[0];
+		Fields += Lod.DistanceFieldData && Lod.DistanceFieldData->IsValid();
+		Cards += Lod.CardRepresentationData && !Lod.CardRepresentationData->MeshCardsBuildData.CardBuildData.IsEmpty();
+	}
+	AddInfo(FString::Printf(TEXT("Native lighting ready: %d unique meshes, %d distance fields, %d mesh cards, %.1fs"),
+		Meshes.Num(), Fields, Cards, FPlatformTime::Seconds() - Start));
+	return TestTrue(TEXT("Native map has generated lighting data"), Fields > 0 && Cards > 0);
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FC2UNativeMapVerify, "C2U.Native.Map.Verify",

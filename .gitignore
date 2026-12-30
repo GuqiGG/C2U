@@ -6,6 +6,7 @@
 
 # Unreal build output
 /renderer/Binaries/
+/renderer/Build/
 /renderer/Intermediate/
 /renderer/Saved/
 /renderer/DerivedDataCache/

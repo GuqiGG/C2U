@@ -484,7 +484,12 @@ void AC2UReplayActor::AdvanceReplayAudio(double PreviousTick, bool bSeek, int32 
 		return;
 	}
 	// Suppress stale cues after a frame hitch, but still consume them to preserve ordering.
-	const double OldestAudibleTick = CurrentTick - Scene->Meta.TickRate * 0.15;
+	const bool bMixAudio = CombatEffects->IsOfflineAudioMixActive();
+	if (bMixAudio && bCaptureAudioFirstFrame)
+	{
+		NextCue = Algo::UpperBoundBy(Cues, PreviousTick, &FC2UReplayCue::Tick);
+	}
+	const double OldestAudibleTick = bMixAudio ? PreviousTick : CurrentTick - Scene->Meta.TickRate * 0.15;
 	const bool bTrace = FParse::Param(FCommandLine::Get(), TEXT("C2UReplayAudioTrace"));
 	while (Cues.IsValidIndex(NextCue) && Cues[NextCue].Tick <= CurrentTick)
 	{
@@ -503,7 +508,7 @@ void AC2UReplayActor::AdvanceReplayAudio(double PreviousTick, bool bSeek, int32 
 		{
 			continue;
 		}
-		const bool bPlayed = CombatEffects->PlayReplayAudio(Event, Cue.Position, Seed, bPov, Cue.Gain);
+		const bool bPlayed = CombatEffects->PlayReplayAudio(Event, Cue.Position, Seed, bPov, Cue.Gain, ReplaySeconds(Cue.Tick));
 		if (bTrace)
 		{
 			UE_LOG(LogC2UReplayAudio, Log, TEXT("tick=%.3f player=%d event=%s mode=%s pos=%s played=%d"),

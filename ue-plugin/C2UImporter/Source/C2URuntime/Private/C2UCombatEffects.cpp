@@ -2,13 +2,19 @@
 
 #include "Algo/BinarySearch.h"
 #include "Audio.h"
+#include "C2UOfflineAudioMixer.h"
 #include "C2UWeaponModel.h"
 #include "C2USceneData.h"
 #include "C2UReplaySmoke.h"
 #include "GameFramework/PlayerController.h"
+#include "Camera/CameraActor.h"
+#include "Engine/SceneCapture2D.h"
 #include "ImageUtils.h"
+#include "NiagaraComponent.h"
+#include "NiagaraSystem.h"
 #include "HAL/FileManager.h"
 #include "Dom/JsonObject.h"
+#include "Misc/App.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
@@ -41,14 +47,15 @@ namespace
 	constexpr int32 MaxSourceSequences = 8, MaxSourceFrames = 12, SourceFrameResolution = 128;
 	constexpr int64 MaxSourceFileBytes = 2 * 1024 * 1024;
 	// Hard limits per replay actor, including cached (hidden) components.
-	constexpr int32 MaxWorldGlow = 96, MaxWorldSurface = 176, MaxDroplets = 64;
+	constexpr int32 MaxWorldGlow = 96, MaxWorldSurface = 384, MaxDroplets = 64;
 	constexpr int32 MaxPovGlow = 16, MaxPovVapor = 8, MaxFlashLights = 8;
 	constexpr int32 MaxActiveShots = 16, MaxActiveImpacts = 10, MaxActiveHits = 10;
 	constexpr double TracerMaxTravelTime = 0.075;
 	constexpr double TracerAfterglow = 0.044;
-	constexpr double ImpactLifetime = 0.24;
+	constexpr double ImpactLifetime = 1.5;
 	constexpr double WallMarkLifetime = 18.0;
 	constexpr int32 MaxWallMarks = 96;
+	constexpr int32 ImpactPuffsPerHit = 3;
 	constexpr int32 MaxBloodStains = 48;
 	constexpr double SprayLifetime = 0.90; // low_mist_away: 1 s max lifetime minus 0.10 s minimum starting age.
 	constexpr double SourceUnit = 2.54;
@@ -61,6 +68,8 @@ namespace
 	const FName RoughnessParameter(TEXT("Roughness"));
 	const FName BaseColorFactor(TEXT("baseColorFactor"));
 	const FName BaseColorTexture(TEXT("baseColorTexture"));
+	const FName ImpactDustTag(TEXT("C2U.ImpactDust"));
+	const FName WallMarkTag(TEXT("C2U.WallMark"));
 
 	// The glTF translucent materials read the alpha channel as opacity, including in cooked builds.
 	// Small, shared textures give the flames, particles and surface marks pixel-level feathering.
@@ -107,11 +116,6 @@ namespace
 	void SortByTime(TArray<EventType>& Events)
 	{
 		Events.StableSort([](const EventType& A, const EventType& B) { return A.Time < B.Time; });
-	}
-
-	FVector BurstPosition(const FVector& Start, const FVector& Velocity, double Age, double Fall)
-	{
-		return Start + Velocity * Age - FVector::UpVector * (Fall * Age * Age);
 	}
 
 	TArray<int16> SynthesizeShot(bool bSilenced, int32 Seed)
@@ -223,9 +227,13 @@ void AC2UCombatEffects::EvaluateAt(double TimeSeconds, const AActor* ViewOwner,
 		return A.IsSet() == B.IsSet() && (!A.IsSet() || A->Equals(*B));
 	};
 	TOptional<FVector> Camera;
-	if (!AreaFires.IsEmpty() || !BloodEvents.IsEmpty())
+	if (!AreaFires.IsEmpty() || !BloodEvents.IsEmpty() || !ImpactEvents.IsEmpty())
 	{
-		if (const APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr)
+		if (ViewOwner && (ViewOwner->IsA<ACameraActor>() || ViewOwner->IsA<ASceneCapture2D>()))
+		{
+			Camera = ViewOwner->GetActorLocation();
+		}
+		else if (const APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr)
 		{
 			FVector Location;
 			FRotator Rotation;
@@ -237,7 +245,7 @@ void AC2UCombatEffects::EvaluateAt(double TimeSeconds, const AActor* ViewOwner,
 	const bool bSameMuzzle = SameSocket(LastViewMuzzle, ViewMuzzle) && SameSocket(LastSilencedMuzzle, SilencedMuzzle);
 	if (!FMath::IsFinite(TimeSeconds) || (!bTimelineNeedsSort && LastEvaluation.IsSet() && LastEvaluation.GetValue() == TimeSeconds
 		&& LastViewOwner.Get() == ViewOwner && bSameMuzzle && bLastWet == bWet
-		&& (!(bAreaFireInView || bBloodSprayInView) || bSameCamera)))
+		&& (!(bAreaFireInView || bBloodSprayInView || bImpactDustInView) || bSameCamera)))
 	{
 		return;
 	}
@@ -257,12 +265,16 @@ void AC2UCombatEffects::EvaluateAt(double TimeSeconds, const AActor* ViewOwner,
 	const int32 PreviousLitShapes = UsedLitShapes;
 	const int32 PreviousGlowSprites = UsedGlowSprites;
 	const int32 PreviousSurfaceSprites = UsedSurfaceSprites;
+	const int32 PreviousImpactDustSprites = UsedImpactDustSprites;
+	const int32 PreviousWallMarkSprites = UsedWallMarkSprites;
 	const int32 PreviousPovGlowSprites = UsedPovGlowSprites;
 	const int32 PreviousPovVaporSprites = UsedPovVaporSprites;
 	const int32 PreviousFlashLights = UsedFlashLights;
 	UsedLitShapes = 0;
 	UsedGlowSprites = 0;
 	UsedSurfaceSprites = 0;
+	UsedImpactDustSprites = 0;
+	UsedWallMarkSprites = 0;
 	UsedPovGlowSprites = 0;
 	UsedPovVaporSprites = 0;
 	UsedFlashLights = 0;
@@ -277,7 +289,6 @@ void AC2UCombatEffects::EvaluateAt(double TimeSeconds, const AActor* ViewOwner,
 				DrawMuzzleFlash(Event, TimeSeconds - Event.Time, bLocalShot ? &Barrel.GetValue() : nullptr, bWet);
 			}
 		});
-	// Prioritize short blood bursts over longer-lived/decorative wall marks under load.
 	bBloodSprayInView = false;
 	DrawRecent(BloodEvents, TimeSeconds - SprayLifetime, TimeSeconds, MaxActiveHits,
 		[this, TimeSeconds, &Camera](const FBloodEvent& Event)
@@ -290,29 +301,80 @@ void AC2UCombatEffects::EvaluateAt(double TimeSeconds, const AActor* ViewOwner,
 	DrawAreaFires(TimeSeconds, Camera);
 	DrawRecent(TracerEvents, TimeSeconds - TracerAfterglow, TimeSeconds + TracerMaxTravelTime, MaxActiveTracers,
 		[this, TimeSeconds](const FTracerEvent& Event) { DrawTracer(Event, TimeSeconds); });
+	bImpactDustInView = false;
 	DrawRecent(ImpactEvents, TimeSeconds - ImpactLifetime, TimeSeconds, MaxActiveImpacts,
-		[this, TimeSeconds](const FEffectEvent& Event) { DrawImpact(Event, TimeSeconds - Event.Time); });
+		[this, TimeSeconds](const FEffectEvent& Event)
+		{
+			bImpactDustInView = true;
+			DrawImpact(Event, TimeSeconds - Event.Time);
+		});
 	DrawRecent(ImpactEvents, TimeSeconds - WallMarkLifetime, TimeSeconds, MaxWallMarks,
 		[this, TimeSeconds](const FEffectEvent& Event) { DrawWallMark(Event, TimeSeconds - Event.Time); });
 	DrawRecent(BloodEvents, TimeSeconds - PoolLifetime, TimeSeconds - PoolDelay, MaxBloodStains,
 		[this, TimeSeconds](const FBloodEvent& Event) { DrawBloodPool(Event, TimeSeconds - Event.Time); });
 
 	HideUnusedComponents(PreviousLitShapes, PreviousGlowSprites, PreviousSurfaceSprites,
-		PreviousPovGlowSprites, PreviousPovVaporSprites, PreviousFlashLights);
+		PreviousImpactDustSprites, PreviousWallMarkSprites, PreviousPovGlowSprites, PreviousPovVaporSprites, PreviousFlashLights);
 }
 
-AC2UCombatEffects::FShotSample& AC2UCombatEffects::LoadShotSample(const FString& Directory, const FString& RelativePath)
+bool AC2UCombatEffects::BeginOfflineAudioMix(const FString& WavPath, double StartTimeSeconds, double EndTimeSeconds, FString& OutError, TOptional<FC2UClipSpeedRamp> SpeedRamp, double OutputDuration)
 {
+	if (OfflineAudioMixer)
+	{
+		OutError = TEXT("An offline audio mix is already active");
+		return false;
+	}
+	TSharedRef<FC2UOfflineAudioMixer> Mixer = MakeShared<FC2UOfflineAudioMixer>();
+	if (!Mixer->Open(WavPath, StartTimeSeconds, EndTimeSeconds, OutError, SpeedRamp, OutputDuration))
+	{
+		return false;
+	}
+	OfflineAudioMixer = Mixer;
+	return true;
+}
+
+void AC2UCombatEffects::AdvanceOfflineAudioMix(double ReplayTimeSeconds, const FTransform& Listener)
+{
+	if (OfflineAudioMixer)
+	{
+		OfflineAudioMixer->Advance(ReplayTimeSeconds, Listener);
+	}
+}
+
+bool AC2UCombatEffects::FinishOfflineAudioMix(FString& OutError)
+{
+	if (!OfflineAudioMixer)
+	{
+		OutError = TEXT("No offline audio mix is active");
+		return false;
+	}
+	const bool bFinished = OfflineAudioMixer->Finish(OutError);
+	OfflineAudioMixer.Reset();
+	return bFinished;
+}
+
+void AC2UCombatEffects::AbortOfflineAudioMix()
+{
+	OfflineAudioMixer.Reset();
+}
+
+bool AC2UCombatEffects::IsOfflineAudioMixActive() const
+{
+	return OfflineAudioMixer.IsValid();
+}
+
+TSharedPtr<const FC2UCombatAudioSample> AC2UCombatEffects::LoadShotSample(const FString& Directory, const FString& RelativePath)
+{
+	if (!FPaths::IsRelative(RelativePath))
+	{
+		return nullptr;
+	}
 	const FString Path = FPaths::ConvertRelativePathToFull(Directory, RelativePath);
-	if (FShotSample* Cached = ShotSamples.Find(Path))
+	if (const auto* Cached = ShotSamples.Find(Path))
 	{
 		return *Cached;
 	}
-	FShotSample& Sample = ShotSamples.Add(Path);
-	if (!FPaths::IsRelative(RelativePath))
-	{
-		return Sample;
-	}
+	TSharedPtr<const FC2UCombatAudioSample>& Cached = ShotSamples.Add(Path);
 	TArray<uint8> File;
 	FWaveModInfo Wave;
 	if (FPaths::IsUnderDirectory(Path, Directory)
@@ -322,14 +384,17 @@ AC2UCombatEffects::FShotSample& AC2UCombatEffects::LoadShotSample(const FString&
 		&& (*Wave.pChannels == 1 || *Wave.pChannels == 2) && *Wave.pSamplesPerSec >= 8000 && *Wave.pSamplesPerSec <= 192000
 		&& Wave.SampleDataSize > 0 && Wave.SampleDataSize % (*Wave.pChannels * sizeof(int16)) == 0)
 	{
-		Sample.PCM.Append(Wave.SampleDataStart, Wave.SampleDataSize);
-		Sample.Rate = *Wave.pSamplesPerSec;
-		Sample.Channels = *Wave.pChannels;
+		const auto Sample = MakeShared<FC2UCombatAudioSample>();
+		Sample->PCM.Append(Wave.SampleDataStart, Wave.SampleDataSize);
+		Sample->Rate = *Wave.pSamplesPerSec;
+		Sample->Channels = *Wave.pChannels;
+		Cached = Sample;
 	}
-	return Sample;
+	return Cached;
 }
 
-bool AC2UCombatEffects::PlayOriginalShot(FVector Muzzle, bool bSilenced, int32 Seed, const FString& WeaponName, bool bFirstPerson)
+bool AC2UCombatEffects::PlayOriginalShot(FVector Muzzle, bool bSilenced, int32 Seed, const FString& WeaponName, bool bFirstPerson,
+	TOptional<double> EventTimeSeconds)
 {
 	if (!bReadShotAudioManifest)
 	{
@@ -358,13 +423,15 @@ bool AC2UCombatEffects::PlayOriginalShot(FVector Muzzle, bool bSilenced, int32 S
 		return false;
 	}
 
-	return PlayAudioLayers(*AudioLayers, ShotAudioDirectory, Muzzle, bSilenced, Seed, bFirstPerson, 1.f, false);
+	return PlayAudioLayers(*AudioLayers, ShotAudioDirectory, Muzzle, bSilenced, Seed, bFirstPerson, 1.f, false, EventTimeSeconds);
 }
 
-bool AC2UCombatEffects::PlayReplayAudio(const FString& Event, FVector Position, int32 Seed, bool bFirstPerson, float Gain)
+bool AC2UCombatEffects::PlayReplayAudio(const FString& Event, FVector Position, int32 Seed, bool bFirstPerson, float Gain,
+	TOptional<double> EventTimeSeconds)
 {
 	const UWorld* World = GetWorld();
-	if (!World || !World->AllowAudioPlayback() || Position.ContainsNaN())
+	const bool bMixOffline = OfflineAudioMixer && EventTimeSeconds.IsSet();
+	if ((!bMixOffline && (!World || !World->AllowAudioPlayback())) || Position.ContainsNaN())
 	{
 		return false;
 	}
@@ -391,14 +458,18 @@ bool AC2UCombatEffects::PlayReplayAudio(const FString& Event, FVector Position, 
 	int32 Version = 0;
 	return ReplayAudioManifest && ReplayAudioManifest->TryGetNumberField(TEXT("version"), Version) && Version == 1
 		&& ReplayAudioManifest->TryGetObjectField(TEXT("events"), Events) && (*Events)->TryGetArrayField(Event, CueLayers)
-		&& PlayAudioLayers(*CueLayers, ReplayAudioDirectory, Position, false, Seed, bFirstPerson, Gain, true);
+		&& PlayAudioLayers(*CueLayers, ReplayAudioDirectory, Position, false, Seed, bFirstPerson, Gain, true, EventTimeSeconds);
 }
 
 bool AC2UCombatEffects::PlayAudioLayers(const TArray<TSharedPtr<FJsonValue>>& AudioLayers, const FString& Directory,
-	FVector Position, bool bSilenced, int32 Seed, bool bFirstPerson, float Gain, bool bReplayCue)
+	FVector Position, bool bSilenced, int32 Seed, bool bFirstPerson, float Gain, bool bReplayCue, TOptional<double> EventTimeSeconds)
 {
-	ActiveShotAudio.RemoveAllSwap([](const TWeakObjectPtr<UAudioComponent>& Voice) { return !Voice.IsValid() || !Voice->IsPlaying(); });
-	ActiveReplayPovAudio.RemoveAllSwap([](const TWeakObjectPtr<UAudioComponent>& Voice) { return !Voice.IsValid() || !Voice->IsPlaying(); });
+	const bool bMixOffline = OfflineAudioMixer && EventTimeSeconds.IsSet();
+	if (!bMixOffline)
+	{
+		ActiveShotAudio.RemoveAllSwap([](const TWeakObjectPtr<UAudioComponent>& Voice) { return !Voice.IsValid() || !Voice->IsPlaying(); });
+		ActiveReplayPovAudio.RemoveAllSwap([](const TWeakObjectPtr<UAudioComponent>& Voice) { return !Voice.IsValid() || !Voice->IsPlaying(); });
+	}
 	FRandomStream Random(Seed);
 	bool bSpawnedVoice = false;
 	for (int32 LayerIndex = 0; LayerIndex < AudioLayers.Num(); ++LayerIndex)
@@ -431,7 +502,7 @@ bool AC2UCombatEffects::PlayAudioLayers(const TArray<TSharedPtr<FJsonValue>>& Au
 		USoundAttenuation* Attenuation = nullptr;
 		if (!bFirstPerson)
 		{
-			TObjectPtr<USoundAttenuation>& Cached = OriginalShotAttenuations.FindOrAdd(Event);
+			TObjectPtr<USoundAttenuation>& Cached = OriginalShotAttenuations.FindOrAdd(Directory / Event);
 			if (!Cached)
 			{
 				Cached = NewObject<USoundAttenuation>(this);
@@ -488,22 +559,31 @@ bool AC2UCombatEffects::PlayAudioLayers(const TArray<TSharedPtr<FJsonValue>>& Au
 				{
 					continue;
 				}
-				const FShotSample& Sample = LoadShotSample(Directory, RelativePath);
-				if (Sample.PCM.IsEmpty())
+				const auto Sample = LoadShotSample(Directory, RelativePath);
+				if (!Sample)
 				{
 					continue;
 				}
 
-				USoundWaveProcedural* Wave = NewObject<USoundWaveProcedural>(this);
-				Wave->SetSampleRate(Sample.Rate);
-				Wave->NumChannels = Sample.Channels;
-				Wave->Duration = static_cast<float>(Sample.PCM.Num()) / (Sample.Channels * sizeof(int16) * Sample.Rate);
-				Wave->bLooping = false;
-				if (!bFirstPerson && Sample.Channels == 2)
+				const float PlaybackVolume = FMath::Clamp(static_cast<float>(Volume) * Gain, 0.0f, 4.0f);
+				bHasSample = true;
+				if (bMixOffline)
 				{
-					const int16* Stereo = reinterpret_cast<const int16*>(Sample.PCM.GetData());
+					bSpawnedVoice |= OfflineAudioMixer->AddVoice(EventTimeSeconds.GetValue(), Sample, Position,
+						Attenuation ? &Attenuation->Attenuation : nullptr, PlaybackVolume, PlaybackPitch);
+					break;
+				}
+
+				USoundWaveProcedural* Wave = NewObject<USoundWaveProcedural>(this);
+				Wave->SetSampleRate(Sample->Rate);
+				Wave->NumChannels = Sample->Channels;
+				Wave->Duration = static_cast<float>(Sample->PCM.Num()) / (Sample->Channels * sizeof(int16) * Sample->Rate);
+				Wave->bLooping = false;
+				if (!bFirstPerson && Sample->Channels == 2)
+				{
+					const int16* Stereo = reinterpret_cast<const int16*>(Sample->PCM.GetData());
 					TArray<int16> Mono;
-					Mono.SetNumUninitialized(Sample.PCM.Num() / (2 * sizeof(int16)));
+					Mono.SetNumUninitialized(Sample->PCM.Num() / (2 * sizeof(int16)));
 					for (int32 Frame = 0; Frame < Mono.Num(); ++Frame)
 					{
 						Mono[Frame] = (static_cast<int32>(Stereo[2 * Frame]) + Stereo[2 * Frame + 1]) / 2;
@@ -513,9 +593,8 @@ bool AC2UCombatEffects::PlayAudioLayers(const TArray<TSharedPtr<FJsonValue>>& Au
 				}
 				else
 				{
-					Wave->QueueAudio(Sample.PCM.GetData(), Sample.PCM.Num());
+					Wave->QueueAudio(Sample->PCM.GetData(), Sample->PCM.Num());
 				}
-				const float PlaybackVolume = FMath::Clamp(static_cast<float>(Volume) * Gain, 0.0f, 4.0f);
 				UAudioComponent* Voice = bFirstPerson
 					? UGameplayStatics::SpawnSound2D(this, Wave, PlaybackVolume, PlaybackPitch)
 					: UGameplayStatics::SpawnSoundAtLocation(this, Wave, Position, FRotator::ZeroRotator,
@@ -526,7 +605,6 @@ bool AC2UCombatEffects::PlayAudioLayers(const TArray<TSharedPtr<FJsonValue>>& Au
 					bSpawnedVoice = true;
 					Voice->StopDelayed(Wave->Duration / PlaybackPitch + 0.06f);
 				}
-				bHasSample = true;
 				break;
 			}
 		}
@@ -538,20 +616,17 @@ bool AC2UCombatEffects::PlayAudioLayers(const TArray<TSharedPtr<FJsonValue>>& Au
 	return bReplayCue ? bSpawnedVoice : !AudioLayers.IsEmpty();
 }
 
-void AC2UCombatEffects::PlayShotAudio(FVector Muzzle, bool bSilenced, int32 Seed, const FString& WeaponName, bool bFirstPerson)
+void AC2UCombatEffects::PlayShotAudio(FVector Muzzle, bool bSilenced, int32 Seed, const FString& WeaponName, bool bFirstPerson,
+	TOptional<double> EventTimeSeconds)
 {
 	const UWorld* World = GetWorld();
-	if (!World || !World->AllowAudioPlayback() || Muzzle.ContainsNaN())
+	const bool bMixOffline = OfflineAudioMixer && EventTimeSeconds.IsSet();
+	if ((!bMixOffline && (!World || !World->AllowAudioPlayback())) || Muzzle.ContainsNaN())
 	{
 		return;
 	}
 
-	ActiveShotAudio.RemoveAllSwap([](const TWeakObjectPtr<UAudioComponent>& Voice)
-	{
-		return !Voice.IsValid() || !Voice->IsPlaying();
-	});
-
-	if (PlayOriginalShot(Muzzle, bSilenced, Seed, WeaponName, bFirstPerson))
+	if (PlayOriginalShot(Muzzle, bSilenced, Seed, WeaponName, bFirstPerson, EventTimeSeconds))
 	{
 		return;
 	}
@@ -575,6 +650,21 @@ void AC2UCombatEffects::PlayShotAudio(FVector Muzzle, bool bSilenced, int32 Seed
 
 	// Each voice consumes its own PCM queue, including when neighbouring shots overlap.
 	const TArray<int16> PCM = SynthesizeShot(bSilenced, Seed);
+	const float Gain = bSilenced ? 0.48f : 0.8f;
+	if (bMixOffline)
+	{
+		const auto Sample = MakeShared<FC2UCombatAudioSample>();
+		Sample->PCM.Append(reinterpret_cast<const uint8*>(PCM.GetData()), PCM.Num() * sizeof(int16));
+		Sample->Rate = ShotSampleRate;
+		Sample->Channels = 1;
+		OfflineAudioMixer->AddVoice(EventTimeSeconds.GetValue(), Sample, Muzzle,
+			bFirstPerson ? nullptr : &Attenuation->Attenuation, Gain, 1.0f);
+		return;
+	}
+	ActiveShotAudio.RemoveAllSwap([](const TWeakObjectPtr<UAudioComponent>& Voice)
+	{
+		return !Voice.IsValid() || !Voice->IsPlaying();
+	});
 	USoundWaveProcedural* Wave = NewObject<USoundWaveProcedural>(this);
 	Wave->SetSampleRate(ShotSampleRate);
 	Wave->NumChannels = 1;
@@ -582,7 +672,7 @@ void AC2UCombatEffects::PlayShotAudio(FVector Muzzle, bool bSilenced, int32 Seed
 	Wave->bLooping = false;
 	Wave->QueueAudio(reinterpret_cast<const uint8*>(PCM.GetData()), PCM.Num() * sizeof(int16));
 	if (UAudioComponent* Voice = UGameplayStatics::SpawnSoundAtLocation(this, Wave, Muzzle, FRotator::ZeroRotator,
-		bSilenced ? 0.48f : 0.8f, 1.0f, 0.0f, Attenuation.Get()))
+		Gain, 1.0f, 0.0f, Attenuation.Get()))
 	{
 		ActiveShotAudio.Add(Voice);
 		// A procedural wave can continue generating silence when its queue runs out.
@@ -617,6 +707,7 @@ void AC2UCombatEffects::StopShotAudio()
 
 void AC2UCombatEffects::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	AbortOfflineAudioMix();
 	StopShotAudio();
 	Super::EndPlay(EndPlayReason);
 }
@@ -624,12 +715,20 @@ void AC2UCombatEffects::EndPlay(const EEndPlayReason::Type EndPlayReason)
 void AC2UCombatEffects::ClearEffects()
 {
 	StopShotAudio();
+	HidePlantedBomb();
+	for (int32 Slot = 0; Slot < NativeFireComponents.Num(); ++Slot)
+	{
+		NativeFireComponents[Slot]->SetVisibility(false);
+		NativeFireComponents[Slot]->DeactivateImmediate();
+		NativeFireIndices[Slot] = INDEX_NONE;
+	}
 	MuzzleEvents.Reset();
 	TracerEvents.Reset();
 	ImpactEvents.Reset();
 	BloodEvents.Reset();
 	LastEvaluation.Reset();
 	LastVisualCamera.Reset();
+	bImpactDustInView = false;
 	bAreaFireInView = false;
 	bBloodSprayInView = false;
 	LastViewOwner.Reset();
@@ -639,17 +738,21 @@ void AC2UCombatEffects::ClearEffects()
 	const int32 PreviousLitShapes = UsedLitShapes;
 	const int32 PreviousGlowSprites = UsedGlowSprites;
 	const int32 PreviousSurfaceSprites = UsedSurfaceSprites;
+	const int32 PreviousImpactDustSprites = UsedImpactDustSprites;
+	const int32 PreviousWallMarkSprites = UsedWallMarkSprites;
 	const int32 PreviousPovGlowSprites = UsedPovGlowSprites;
 	const int32 PreviousPovVaporSprites = UsedPovVaporSprites;
 	const int32 PreviousFlashLights = UsedFlashLights;
 	UsedLitShapes = 0;
 	UsedGlowSprites = 0;
 	UsedSurfaceSprites = 0;
+	UsedImpactDustSprites = 0;
+	UsedWallMarkSprites = 0;
 	UsedPovGlowSprites = 0;
 	UsedPovVaporSprites = 0;
 	UsedFlashLights = 0;
 	HideUnusedComponents(PreviousLitShapes, PreviousGlowSprites, PreviousSurfaceSprites,
-		PreviousPovGlowSprites, PreviousPovVaporSprites, PreviousFlashLights);
+		PreviousImpactDustSprites, PreviousWallMarkSprites, PreviousPovGlowSprites, PreviousPovVaporSprites, PreviousFlashLights);
 }
 
 void AC2UCombatEffects::BuildSpriteTextures()
@@ -697,17 +800,6 @@ void AC2UCombatEffects::BuildSpriteTextures()
 		const double Core = RadialFalloff(Shape, 0.20, 0.60);
 		const double Wisps = RadialFalloff(Shape, 0.12, 0.89) * (0.32 + 0.20 * FMath::Cos(16.0 * UV.X + 11.0 * UV.Y));
 		return FLinearColor(0.47 + 0.29 * Core, 0.018 + 0.018 * Core, 0.021f, FMath::Max(Core, Wisps));
-	});
-	SpriteTextures[static_cast<int32>(ESprite::WallMark)] = MakeSpriteTexture([](const FVector2D& UV)
-	{
-		const double Angle = FMath::Atan2(UV.Y, UV.X);
-		const double Radius = UV.Size() * (1.0 + 0.12 * FMath::Sin(5.0 * Angle) + 0.09 * FMath::Cos(9.0 * Angle));
-		const double Pit = RadialFalloff(Radius, 0.19, 0.42);
-		const double Ring = RadialFalloff(Radius, 0.46, 0.69) * (1.0 - Pit);
-		const double Dust = RadialFalloff(Radius, 0.36, 0.89);
-		const double Grain = 0.78 + 0.22 * FMath::Sin(89.0 * UV.X) * FMath::Cos(73.0 * UV.Y);
-		const double Chip = (0.13 * Ring + 0.027 * Dust) * Grain * (0.84 + 0.16 * FMath::Sin(Angle));
-		return FLinearColor(0.013 + Chip, 0.009 + Chip * 0.87, 0.007 + Chip * 0.71, FMath::Max(Pit, Dust * Grain * 0.58));
 	});
 	SpriteTextures[static_cast<int32>(ESprite::BloodStain)] = MakeSpriteTexture([](const FVector2D& UV)
 	{
@@ -841,9 +933,252 @@ void AC2UCombatEffects::LoadAreaFires(const C2U::FScene& Scene)
 		}
 	}
 	LastEvaluation.Reset();
-	if (!AreaFires.IsEmpty() && !bTriedAreaFireVisuals)
+}
+
+void AC2UCombatEffects::LoadPlantedBombs(const C2U::FScene& Scene)
+{
+	HidePlantedBomb();
+	PlantedBombs.Reset();
+	const auto EventTime = [&Scene](int32 Tick)
 	{
-		LoadAreaFireVisuals();
+		return (static_cast<double>(Tick) - Scene.Meta.FirstTick) / Scene.Meta.TickRate;
+	};
+	constexpr double DefaultCountdown = 41.0;
+	int32 ActiveBomb = INDEX_NONE;
+	for (const C2U::FEvent& Event : Scene.Events)
+	{
+		const bool bPlant = Event.Name == "bomb_planted";
+		const bool bExplode = Event.Name == "bomb_exploded";
+		if (!bPlant && !bExplode && Event.Name != "bomb_defused" && Event.Name != "round_start")
+		{
+			continue;
+		}
+		const double Time = EventTime(Event.Tick);
+		if (PlantedBombs.IsValidIndex(ActiveBomb))
+		{
+			FPlantedBomb& Bomb = PlantedBombs[ActiveBomb];
+			Bomb.End = FMath::Min(Bomb.End, Time);
+			if (bExplode)
+			{
+				Bomb.Detonation = Time;
+				Bomb.End = Time;
+			}
+			ActiveBomb = INDEX_NONE;
+		}
+		if (!bPlant)
+		{
+			continue;
+		}
+
+		const C2U::FValue* User = Event.Find("user_steamid");
+		uint64 SteamId = 0;
+		if (User && User->Kind == C2U::FValue::EKind::Str)
+		{
+			SteamId = FCStringAnsi::Strtoui64(User->Str.c_str(), nullptr, 10);
+		}
+		else if (User && User->Kind == C2U::FValue::EKind::Int && User->Int > 0)
+		{
+			SteamId = User->Int;
+		}
+		const C2U::FValue* UserName = Event.Find("user_name");
+		C2U::FPlayerSample Planter;
+		for (const C2U::FPlayerTrack& Track : Scene.Players)
+		{
+			const bool bMatch = SteamId != 0 ? Track.SteamId == SteamId
+				: UserName && UserName->Kind == C2U::FValue::EKind::Str && Track.Name == UserName->Str;
+			if (bMatch && !Track.Ticks.empty() && Event.Tick >= static_cast<int64>(Track.Ticks.front()) - C2U::MaxInterpGapTicks
+				&& Event.Tick <= static_cast<int64>(Track.Ticks.back()) + C2U::MaxInterpGapTicks)
+			{
+				Planter = C2U::SamplePlayer(Track, Event.Tick);
+				break;
+			}
+		}
+		const C2U::FValue* Recorded = Event.Find("position");
+		const bool bRecorded = Recorded && Recorded->Kind == C2U::FValue::EKind::Vec3;
+		if (!bRecorded && !Planter.bValid)
+		{
+			continue;
+		}
+		const C2U::FVec3f& Source = bRecorded ? Recorded->Vec3 : Planter.Position;
+		const FVector Position(Source.X, Source.Y, Source.Z);
+		if (Position.ContainsNaN())
+		{
+			continue;
+		}
+		ActiveBomb = PlantedBombs.Add({Time, Time + DefaultCountdown, Time + DefaultCountdown,
+			Position, Planter.Yaw, !bRecorded, {}, {}});
+	}
+
+	for (FPlantedBomb& Bomb : PlantedBombs)
+	{
+		// Demos generally carry the plant and outcome, so derive the missing pulse times
+		// from the countdown. Defusing only stops the sequence; it never accelerates it.
+		const double Countdown = Bomb.Detonation - Bomb.Start;
+		if (Countdown <= 0.0)
+		{
+			continue;
+		}
+		const double End = FMath::Min3(Bomb.End, Bomb.Start + 120.0, EventTime(Scene.Meta.LastTick) + 0.001);
+		for (double Pulse = Bomb.Start + 1.0; Pulse < End; )
+		{
+			Bomb.Pulses.Add(Pulse);
+			const double RemainingFraction = FMath::Clamp((Bomb.Detonation - Pulse) / Countdown, 0.0, 1.0);
+			Pulse += FMath::Max(0.15, 0.1 + 0.9 * RemainingFraction);
+		}
+	}
+}
+
+void AC2UCombatEffects::HidePlantedBomb()
+{
+	VisibleBombIndex = INDEX_NONE;
+	if (PlantedBombModel)
+	{
+		PlantedBombModel->SetVisibility(false);
+		PlantedBombLight->SetVisibility(false);
+		if (PlantedBombIndicator)
+		{
+			PlantedBombIndicator->SetVisibility(false);
+		}
+	}
+}
+
+void AC2UCombatEffects::PlacePlantedBomb(FPlantedBomb& Bomb)
+{
+	if (!Bomb.Placement.IsSet())
+	{
+		const FVector Forward = FRotator(0.0, Bomb.Yaw, 0.0).Vector();
+		FVector Position = Bomb.Position;
+		FVector Up = FVector::UpVector;
+		if (UWorld* World = GetWorld())
+		{
+			const FCollisionQueryParams Query(SCENE_QUERY_STAT(C2UPlantedBombGround), true, this);
+			const FCollisionObjectQueryParams StaticWorld(ECC_WorldStatic);
+			if (Bomb.bUsePlanterPosition)
+			{
+				const FVector HandHeight(0.0, 0.0, 16.0);
+				const FVector InFront = Position + 35.0 * Forward;
+				FHitResult Wall;
+				if (!World->LineTraceSingleByObjectType(Wall, Position + HandHeight, InFront + HandHeight, StaticWorld, Query))
+				{
+					Position = InFront;
+				}
+			}
+			FHitResult Ground;
+			if (World->LineTraceSingleByObjectType(Ground, Position + FVector(0, 0, 22),
+				Position - FVector(0, 0, 65), StaticWorld, Query) && Ground.ImpactNormal.Z > 0.6)
+			{
+				Position = Ground.ImpactPoint;
+				Up = Ground.ImpactNormal;
+			}
+		}
+		// The local C4 mesh extends about four centimetres below the weapon anchor.
+		Bomb.Placement = FTransform(FRotationMatrix::MakeFromZX(Up, Forward).ToQuat(), Position + 4.2 * Up);
+	}
+}
+
+void AC2UCombatEffects::PlayBombPulse(FPlantedBomb& Bomb, int32 Pulse, const FVector& Position)
+{
+	const double Time = Bomb.Pulses[Pulse];
+	const bool bFinalTenSeconds = Bomb.Detonation - Time <= 10.0;
+	const TCHAR* Cue = bFinalTenSeconds
+		? (Pulse % 2 == 0 ? TEXT("C4.PlantSound_10sec") : TEXT("C4.PlantSoundB_10sec"))
+		: (Pulse % 2 == 0 ? TEXT("C4.PlantSound") : TEXT("C4.PlantSoundB"));
+	PlayReplayAudio(Cue, Position, Pulse, false, 1.0f, Time);
+}
+
+void AC2UCombatEffects::EvaluatePlantedBomb(double TimeSeconds, TOptional<double> PreviousAudioTime)
+{
+	// The last crossed pulse can belong to a bomb that ended before this frame.
+	if (OfflineAudioMixer && PreviousAudioTime.IsSet())
+	{
+		const double Previous = PreviousAudioTime.GetValue();
+		const int32 FirstBomb = FMath::Max(0, Algo::UpperBoundBy(PlantedBombs, Previous, &FPlantedBomb::Start) - 1);
+		for (int32 BombIndex = FirstBomb; PlantedBombs.IsValidIndex(BombIndex) && PlantedBombs[BombIndex].Start <= TimeSeconds; ++BombIndex)
+		{
+			FPlantedBomb& Bomb = PlantedBombs[BombIndex];
+			const int32 FirstPulse = Algo::UpperBound(Bomb.Pulses, Previous);
+			const int32 EndPulse = Algo::UpperBound(Bomb.Pulses, TimeSeconds);
+			if (FirstPulse < EndPulse)
+			{
+				PlacePlantedBomb(Bomb);
+				const FVector Position = Bomb.Placement->TransformPosition(FVector(2.0, 0.0, 5.6));
+				for (int32 Pulse = FirstPulse; Pulse < EndPulse; ++Pulse)
+				{
+					PlayBombPulse(Bomb, Pulse, Position);
+				}
+			}
+		}
+	}
+	const int32 Index = Algo::UpperBoundBy(PlantedBombs, TimeSeconds, &FPlantedBomb::Start) - 1;
+	if (!PlantedBombs.IsValidIndex(Index) || TimeSeconds >= PlantedBombs[Index].End)
+	{
+		if (VisibleBombIndex != INDEX_NONE)
+		{
+			HidePlantedBomb();
+		}
+		return;
+	}
+	FPlantedBomb& Bomb = PlantedBombs[Index];
+	if (!PlantedBombModel)
+	{
+		PlantedBombModel = NewObject<UC2UWeaponModel>(this);
+		PlantedBombModel->SetupAttachment(RootComponent);
+		PlantedBombModel->SetMobility(EComponentMobility::Movable);
+		PlantedBombModel->SetVisibility(false);
+		PlantedBombModel->SetFirstPerson(false);
+		PlantedBombModel->RegisterComponent();
+		PlantedBombModel->LoadWeapon(TEXT("c4"));
+
+		PlantedBombLight = NewObject<UPointLightComponent>(this);
+		PlantedBombLight->SetupAttachment(PlantedBombModel);
+		PlantedBombLight->SetRelativeLocation(FVector(2.0, 0.0, 5.6));
+		PlantedBombLight->SetMobility(EComponentMobility::Movable);
+		PlantedBombLight->SetCastShadows(false);
+		PlantedBombLight->SetIntensityUnits(ELightUnits::Lumens);
+		PlantedBombLight->SetIntensity(3.0f);
+		PlantedBombLight->SetAttenuationRadius(45.0f);
+		PlantedBombLight->SetSourceRadius(0.3f);
+		PlantedBombLight->SetLightColor(FLinearColor(1.0f, 0.012f, 0.002f), false);
+		PlantedBombLight->SetVisibility(false);
+		PlantedBombLight->RegisterComponent();
+
+		if (SphereMesh && GlowingSpriteMaterial)
+		{
+			PlantedBombIndicator = NewObject<UStaticMeshComponent>(this);
+			PlantedBombIndicator->SetupAttachment(PlantedBombModel);
+			PlantedBombIndicator->SetRelativeLocation(FVector(2.0, 0.0, 4.5));
+			PlantedBombIndicator->SetRelativeScale3D(FVector(0.007));
+			PlantedBombIndicator->SetStaticMesh(SphereMesh);
+			UMaterialInstanceDynamic* Glow = UMaterialInstanceDynamic::Create(GlowingSpriteMaterial, PlantedBombIndicator);
+			Glow->SetVectorParameterValue(BaseColorFactor, FLinearColor(12.0f, 0.12f, 0.035f));
+			PlantedBombIndicator->SetMaterial(0, Glow);
+			PlantedBombIndicator->SetMobility(EComponentMobility::Movable);
+			PlantedBombIndicator->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			PlantedBombIndicator->SetCanEverAffectNavigation(false);
+			PlantedBombIndicator->SetCastShadow(false);
+			PlantedBombIndicator->SetVisibility(false);
+			PlantedBombIndicator->RegisterComponent();
+		}
+	}
+	PlacePlantedBomb(Bomb);
+	if (VisibleBombIndex != Index)
+	{
+		VisibleBombIndex = Index;
+		PlantedBombModel->SetWorldTransform(Bomb.Placement.GetValue());
+		PlantedBombModel->SetVisibility(true);
+	}
+
+	const int32 Pulse = Algo::UpperBound(Bomb.Pulses, TimeSeconds) - 1;
+	const bool bBlink = Pulse >= 0 && TimeSeconds - Bomb.Pulses[Pulse] < 0.09;
+	PlantedBombLight->SetVisibility(bBlink);
+	if (PlantedBombIndicator)
+	{
+		PlantedBombIndicator->SetVisibility(bBlink);
+	}
+	if (!OfflineAudioMixer && Pulse >= 0 && PreviousAudioTime.IsSet() && Bomb.Pulses[Pulse] > PreviousAudioTime.GetValue()
+		&& TimeSeconds - Bomb.Pulses[Pulse] < 0.25)
+	{
+		PlayBombPulse(Bomb, Pulse, PlantedBombLight->GetComponentLocation());
 	}
 }
 
@@ -1101,6 +1436,47 @@ void AC2UCombatEffects::DrawAreaFires(double TimeSeconds, const TOptional<FVecto
 				}
 			}
 		}
+		if (!bLookedUpNativeFire)
+		{
+			bLookedUpNativeFire = true;
+			NativeFireSystem = LoadObject<UNiagaraSystem>(nullptr,
+				TEXT("/NiagaraFluids/Templates/Gas/3D/Systems/Grid3D_Gas_Fire.Grid3D_Gas_Fire"));
+			UE_LOG(LogTemp, Display, TEXT("C2U Niagara 3D fire asset loaded: %d"), NativeFireSystem != nullptr);
+		}
+		if (NativeFireSystem && FApp::CanEverRender())
+		{
+			const int32 Slot = Drawn - 1;
+			if (!NativeFireComponents.IsValidIndex(Slot))
+			{
+				UNiagaraComponent* Component = NewObject<UNiagaraComponent>(this, NAME_None, RF_Transient);
+				Component->SetupAttachment(GetRootComponent());
+				Component->SetAutoActivate(false);
+				Component->SetAsset(NativeFireSystem);
+				Component->SetAllowScalability(false);
+				Component->SetForceSolo(true);
+				Component->SetAgeUpdateMode(ENiagaraAgeUpdateMode::DesiredAge);
+				Component->SetSeekDelta(1.f / 30.f);
+				Component->SetMaxSimTime(0.005f);
+				Component->SetCanRenderWhileSeeking(true);
+				Component->SetVariableInt(TEXT("User.ResolutionMaxAxis"), 48);
+				Component->SetVariableVec3(TEXT("User.WorldSpaceSize"), FVector(310.0, 310.0, 145.0));
+				Component->RegisterComponent();
+				NativeFireComponents.Add(Component);
+				NativeFireIndices.Add(INDEX_NONE);
+			}
+			UNiagaraComponent* Component = NativeFireComponents[Slot];
+			if (NativeFireIndices[Slot] != Index || !Component->IsActive())
+			{
+				NativeFireIndices[Slot] = Index;
+				Component->SetWorldLocation(Fire.Ground[0].Position + FVector(0.0, 0.0, 62.0));
+				Component->Activate(true);
+			}
+			Component->SetDesiredAge(static_cast<float>(Age));
+			Component->SetVisibility(true);
+			// Active only reports the simulation lifecycle, not whether its GPU grid is visible.
+			// Keep the ground-level flame layer while the volume warms up or is culled.
+		}
+		if (!bTriedAreaFireVisuals) { LoadAreaFireVisuals(); }
 		const FSourceFlipbook& Flames = Fire.bIncendiary ? IncendiaryFire : MolotovFire;
 		const FSourceFlipbook& Edge = Fire.bIncendiary ? IncendiaryFire : MolotovEdge;
 		const bool bDistant = DistanceSq > FMath::Square(3200.0);
@@ -1244,6 +1620,15 @@ void AC2UCombatEffects::DrawAreaFires(double TimeSeconds, const TOptional<FVecto
 			DrawFlashLight(Fire.Ground[0].Position + FVector(0, 0, 48), static_cast<float>(1600.0 * Life));
 		}
 	}
+	for (int32 Slot = Drawn; Slot < NativeFireComponents.Num(); ++Slot)
+	{
+		if (NativeFireIndices[Slot] != INDEX_NONE)
+		{
+			NativeFireComponents[Slot]->SetVisibility(false);
+			NativeFireComponents[Slot]->DeactivateImmediate();
+			NativeFireIndices[Slot] = INDEX_NONE;
+		}
+	}
 }
 
 void AC2UCombatEffects::DrawTracer(const FTracerEvent& Event, double TimeSeconds)
@@ -1277,47 +1662,77 @@ void AC2UCombatEffects::DrawTracer(const FTracerEvent& Event, double TimeSeconds
 
 void AC2UCombatEffects::DrawImpact(const FEffectEvent& Event, double Age)
 {
-	const FVector Origin = Event.Position + Event.Direction * 0.8;
-	const FQuat Surface = FRotationMatrix::MakeFromZ(Event.Direction).ToQuat();
-	const double Pulse = RadialFalloff(Age, 0.0, 0.036);
-	if (Pulse > 0.0)
+	if (!bTriedConcreteImpactDust)
 	{
-		DrawSprite(ESprite::Streak, Origin, Surface, FVector2D(5.0, 6.0) * (0.4 + 0.6 * Pulse),
-			FLinearColor(22000.0f * Pulse, 14500.0f * Pulse, 6800.0f * Pulse, Pulse));
+		bTriedConcreteImpactDust = true;
+		ConcreteImpactDust = LoadFlipbook(TEXT("materials/particle/smoke/smokeburst/smokeloop_i_0_sc.mks"),
+			TEXT("materials/particle/smoke/smokeburst/smokeloop_i_0_sc.vtex_c"));
 	}
-
+	const FQuat Surface = FRotationMatrix::MakeFromZ(Event.Direction).ToQuat();
 	FRandomStream Random(Event.Seed);
-	for (int32 Index = 0; Index < 7; ++Index)
+	// impact_concrete_child_smoke: CP6 controls count. The replay lacks that value, so use three puffs.
+	for (int32 Puff = 0; Puff < ImpactPuffsPerHit; ++Puff)
 	{
-		const FVector Ray = Random.VRandCone(Event.Direction, 1.15f);
-		const FVector Velocity = Ray * Random.FRandRange(65.0, 240.0);
-		const double Lifetime = Random.FRandRange(0.06, 0.14);
-		const double Fade = RadialFalloff(Age, 0.03, Lifetime);
-		const FVector Position = BurstPosition(Origin, Velocity, Age, 180.0);
-		if (Fade > 0.0 && FVector::DotProduct(Position - Event.Position, Event.Direction) > 0.0)
+		const double Life = Random.FRandRange(0.75, 1.5);
+		const FVector LocalVelocity(Random.FRandRange(-65.0, 65.0), Random.FRandRange(-65.0, 65.0), Random.FRandRange(50.0, 125.0));
+		const FVector Start = Event.Position + Event.Direction * 1.5;
+		const FVector Position = Start + Surface.RotateVector(LocalVelocity) * SourceUnit * (1.0 - FMath::Exp(-4.0 * Age)) / 4.0;
+		const float Alpha = Random.FRandRange(0.156863f, 0.627451f) * RadialFalloff(Age / Life, 0.03, 1.0);
+		const double Radius = SourceUnit * FMath::Lerp(3.0, 6.0, (Life - 0.75) / 0.75) * (1.0 + Age * 1.6) * 1.2;
+		const FQuat Roll(FVector::UpVector, Random.FRandRange(0.0, UE_DOUBLE_TWO_PI));
+		const float Color = Random.FRandRange(0.f, 1.f);
+		// Source sprite overbright is 1.4. Use the unlit sprite path to approximate its lighting.
+		FLinearColor Tint = FMath::Lerp(FLinearColor(FColor(169, 177, 182)), FLinearColor(FColor(205, 209, 213)), Color) * 1.4f;
+		Tint.A = Alpha;
+		if (Age < Life)
 		{
-			const FQuat Rotation = FRotationMatrix::MakeFromX(Velocity - FVector::UpVector * (360.0 * Age)).ToQuat();
-			DrawCrossedSprite(ESprite::Streak, Position, Rotation, FVector2D(4.8, 1.5),
-				FLinearColor(15000.0f * Fade, 6700.0f * Fade, 1700.0f * Fade, Fade));
+			if (UTexture2D* Texture = SampleFlipbook(ConcreteImpactDust, 0, Age / Life, false))
+			{
+				const FVector Facing = LastVisualCamera ? UnitDirection(*LastVisualCamera - Position, Event.Direction) : Event.Direction;
+				const FQuat Billboard = FRotationMatrix::MakeFromZ(Facing).ToQuat();
+				DrawPooledTextureSprite(Texture, Position, Billboard * Roll, FVector2D(2.0 * Radius), Tint,
+					ImpactDustSprites, UsedImpactDustSprites, GlowingSpriteMaterial, MaxActiveImpacts * ImpactPuffsPerHit, false, ImpactDustTag);
+			}
 		}
 	}
-
-	const double Dust = RadialFalloff(Age, 0.025, ImpactLifetime);
-	const FVector Cloud = Origin + Event.Direction * (2.5 + Age * 32.0) + FVector::UpVector * (Age * 20.0);
-	DrawCrossedSprite(ESprite::Mist, Cloud, Surface, FVector2D(11.0, 9.0) * (0.55 + Age * 6.5),
-		FLinearColor(0.27f, 0.21f, 0.15f, 0.25 * Dust));
 }
 
 void AC2UCombatEffects::DrawWallMark(const FEffectEvent& Event, double Age)
 {
+	if (!bTriedConcreteBulletHoles)
+	{
+		bTriedConcreteBulletHoles = true;
+		constexpr const TCHAR* Names[] = {
+			TEXT("bullethole_concrete_1_color_psd_5d8baebd"), TEXT("bullethole_concrete_2_color_psd_88f01191"),
+			TEXT("bullethole_concrete_3_color_psd_7a183c58"), TEXT("bullethole_concrete_4_color_psd_3f340bf4"),
+			TEXT("bullethole_concrete_5_color_psd_8749f561")
+		};
+		for (const TCHAR* Name : Names)
+		{
+			const FString Base = FString(TEXT("materials/decals/concrete/")) + Name;
+			const FString Path = C2U::LoadReplayVisualAsset(*(Base + TEXT(".png")), *(Base + TEXT(".vtex_c")));
+			if (!Path.IsEmpty())
+			{
+				if (UTexture2D* Texture = FImageUtils::ImportFileAsTexture2D(Path))
+				{
+					ConcreteBulletHoles.Add(Texture);
+				}
+			}
+		}
+	}
+	if (ConcreteBulletHoles.IsEmpty()) { return; }
 	FRandomStream Random(Event.Seed);
-	const double Width = Random.FRandRange(3.6, 6.4);
+	const int32 Variant = Random.RandRange(0, ConcreteBulletHoles.Num() - 1);
 	const FQuat Surface = FRotationMatrix::MakeFromZ(Event.Direction).ToQuat();
-	const FQuat Roll(FVector::UpVector, Random.FRandRange(0.0, 2.0 * UE_DOUBLE_PI));
+	const FQuat Roll(FVector::UpVector, Random.FRandRange(0.0, UE_DOUBLE_TWO_PI));
 	const float Fade = RadialFalloff(Age, WallMarkLifetime - 3.0, WallMarkLifetime);
-	DrawSprite(ESprite::WallMark, Event.Position + Event.Direction * 0.16, Surface * Roll,
-		FVector2D(Width, Width * 0.85), FLinearColor(1.0f, 1.0f, 1.0f, 0.91f * Fade));
+	// Bias the plane above the traced surface to limit z-fighting at shallow viewing angles.
+	constexpr double WallMarkOffsetCm = 0.75;
+	DrawPooledTextureSprite(ConcreteBulletHoles[Variant], Event.Position + Event.Direction * WallMarkOffsetCm, Surface * Roll,
+		FVector2D(3.0 * SourceUnit), FLinearColor(1.f, 1.f, 1.f, Fade),
+		WallMarkSprites, UsedWallMarkSprites, LitSpriteMaterial, MaxWallMarks, false, WallMarkTag);
 }
+
 
 void AC2UCombatEffects::DrawBloodSpray(const FBloodEvent& Event, double Age, const TOptional<FVector>& Camera)
 {
@@ -1344,6 +1759,9 @@ void AC2UCombatEffects::DrawBloodSpray(const FBloodEvent& Event, double Age, con
 		bool bTrail;
 	};
 	// The engine's impact-tier selection is not recorded. Use the low graph, not the unused low_vis_spray definition.
+	constexpr int32 BloodCountMultiplier = 4;
+	constexpr double BloodLinearScale = 1.587401051; // cube root of four: four times the volume
+	constexpr double BloodDensityMultiplier = 4.0;
 	const FLayer BloodLayers[] = {
 		{BloodMist, bClose ? 4 : 2, 0, 2, 0.5, 1.0, 0.1, 0.125, 7.0, 8.0,
 			FVector(-100, -50, -50), FVector(-50, 50, 50), 50.0, -50.0, 0.125, 0.25, 2.0, 0.0, 0.5, 1.0, FColor(97, 0, 0), false},
@@ -1358,12 +1776,12 @@ void AC2UCombatEffects::DrawBloodSpray(const FBloodEvent& Event, double Age, con
 	{
 		const FLayer& L = BloodLayers[LayerIndex];
 		FRandomStream Random(static_cast<int32>(HashCombineFast(GetTypeHash(Event.Seed), GetTypeHash(LayerIndex))));
-		for (int32 Index = 0; Index < L.Count; ++Index)
+		for (int32 Index = 0; Index < L.Count * BloodCountMultiplier; ++Index)
 		{
 			const double Lifetime = Random.FRandRange(L.MinLife, L.MaxLife);
 			const double T = Age + Random.FRandRange(L.MinAge, L.MaxAge);
-			const double Radius = SourceUnit * Random.FRandRange(L.MinRadius, L.MaxRadius);
-			const double Offset = SourceUnit * Random.FRandRange(0.0, 2.0);
+			const double Radius = SourceUnit * BloodLinearScale * Random.FRandRange(L.MinRadius, L.MaxRadius);
+			const double Offset = SourceUnit * BloodLinearScale * Random.FRandRange(0.0, 2.0);
 			const FVector Start = Event.Position + Random.VRand() * Offset;
 			const int32 Sequence = Random.RandRange(L.MinSequence, L.MaxSequence);
 			const double Roll = Random.FRandRange(0.0, 2.0 * UE_DOUBLE_PI);
@@ -1381,7 +1799,7 @@ void AC2UCombatEffects::DrawBloodSpray(const FBloodEvent& Event, double Age, con
 			const auto PositionAt = [&](double Time)
 			{
 				const double Travel = L.Drag > 0.0 ? (1.0 - FMath::Exp(-L.Drag * Time)) / L.Drag : Time;
-				return Start + Velocity * Travel + 0.5 * Acceleration * Time * Time;
+				return Start + BloodLinearScale * (Velocity * Travel + 0.5 * Acceleration * Time * Time);
 			};
 			FVector P = PositionAt(Age);
 			if (Event.Ground && FVector::DotProduct(P - *Event.Ground, Event.GroundNormal) <= 0.1)
@@ -1403,7 +1821,7 @@ void AC2UCombatEffects::DrawBloodSpray(const FBloodEvent& Event, double Age, con
 				Extent.Y = Length;
 			}
 			FLinearColor Color = FLinearColor::FromSRGBColor(L.Tint);
-			Color.A = static_cast<float>(Opacity * (1.0 - Phase));
+			Color.A = static_cast<float>(1.0 - FMath::Pow(1.0 - FMath::Clamp(Opacity * (1.0 - Phase), 0.0, 1.0), BloodDensityMultiplier));
 			if (UTexture2D* Texture = SampleFlipbook(L.Book, Sequence, Phase, false))
 			{
 				DrawTextureSprite(Texture, false, P, Facing, Extent, Color);
@@ -1433,7 +1851,7 @@ void AC2UCombatEffects::DrawBloodPool(const FBloodEvent& Event, double Age)
 }
 
 UStaticMeshComponent* AC2UCombatEffects::AcquireMesh(TArray<TObjectPtr<UStaticMeshComponent>>& Pool, int32& Used,
-	UStaticMesh* Mesh, UMaterialInterface* Material, int32 Limit, bool bFirstPerson)
+	UStaticMesh* Mesh, UMaterialInterface* Material, int32 Limit, bool bFirstPerson, FName Tag)
 {
 	if (!Mesh || !Material || Used >= Limit)
 	{
@@ -1453,6 +1871,10 @@ UStaticMeshComponent* AC2UCombatEffects::AcquireMesh(TArray<TObjectPtr<UStaticMe
 		Shape->SetAffectDynamicIndirectLighting(false);
 		Shape->SetVisibleInRayTracing(false);
 		Shape->SetReceivesDecals(false);
+		if (!Tag.IsNone())
+		{
+			Shape->ComponentTags.Add(Tag);
+		}
 		if (bFirstPerson)
 		{
 			Shape->SetFirstPersonPrimitiveType(EFirstPersonPrimitiveType::FirstPerson);
@@ -1503,17 +1925,24 @@ void AC2UCombatEffects::DrawSprite(ESprite Sprite, const FVector& Position, cons
 void AC2UCombatEffects::DrawTextureSprite(UTexture2D* Texture, bool bGlow, const FVector& Position, const FQuat& Rotation,
 	const FVector2D& SizeCm, const FLinearColor& Color)
 {
-	if (!Texture || Color.A <= 0.002f)
-	{
-		return;
-	}
 	TArray<TObjectPtr<UStaticMeshComponent>>& Pool = bDrawFirstPerson
 		? (bGlow ? PovGlowSprites : PovVaporSprites) : (bGlow ? GlowSprites : SurfaceSprites);
 	int32& Used = bDrawFirstPerson
 		? (bGlow ? UsedPovGlowSprites : UsedPovVaporSprites) : (bGlow ? UsedGlowSprites : UsedSurfaceSprites);
 	const int32 Limit = bDrawFirstPerson ? (bGlow ? MaxPovGlow : MaxPovVapor) : (bGlow ? MaxWorldGlow : MaxWorldSurface);
-	if (UStaticMeshComponent* Shape = AcquireMesh(Pool, Used, PlaneMesh,
-		bGlow ? GlowingSpriteMaterial.Get() : LitSpriteMaterial.Get(), Limit, bDrawFirstPerson))
+	DrawPooledTextureSprite(Texture, Position, Rotation, SizeCm, Color, Pool, Used,
+		bGlow ? GlowingSpriteMaterial.Get() : LitSpriteMaterial.Get(), Limit, bDrawFirstPerson);
+}
+
+void AC2UCombatEffects::DrawPooledTextureSprite(UTexture2D* Texture, const FVector& Position, const FQuat& Rotation,
+	const FVector2D& SizeCm, const FLinearColor& Color, TArray<TObjectPtr<UStaticMeshComponent>>& Pool,
+	int32& Used, UMaterialInterface* Material, int32 Limit, bool bFirstPerson, FName Tag)
+{
+	if (!Texture || Color.A <= 0.002f)
+	{
+		return;
+	}
+	if (UStaticMeshComponent* Shape = AcquireMesh(Pool, Used, PlaneMesh, Material, Limit, bFirstPerson, Tag))
 	{
 		UMaterialInstanceDynamic* MID = CastChecked<UMaterialInstanceDynamic>(Shape->GetMaterial(0));
 		MID->SetTextureParameterValue(BaseColorTexture, Texture);
@@ -1555,7 +1984,8 @@ void AC2UCombatEffects::DrawFlashLight(const FVector& Position, float Intensity)
 }
 
 void AC2UCombatEffects::HideUnusedComponents(int32 PreviousLitShapes, int32 PreviousGlowSprites, int32 PreviousSurfaceSprites,
-	int32 PreviousPovGlowSprites, int32 PreviousPovVaporSprites, int32 PreviousFlashLights)
+	int32 PreviousImpactDustSprites, int32 PreviousWallMarkSprites, int32 PreviousPovGlowSprites,
+	int32 PreviousPovVaporSprites, int32 PreviousFlashLights)
 {
 	for (int32 Index = UsedLitShapes; Index < PreviousLitShapes; ++Index)
 	{
@@ -1568,6 +1998,14 @@ void AC2UCombatEffects::HideUnusedComponents(int32 PreviousLitShapes, int32 Prev
 	for (int32 Index = UsedSurfaceSprites; Index < PreviousSurfaceSprites; ++Index)
 	{
 		SurfaceSprites[Index]->SetVisibility(false);
+	}
+	for (int32 Index = UsedImpactDustSprites; Index < PreviousImpactDustSprites; ++Index)
+	{
+		ImpactDustSprites[Index]->SetVisibility(false);
+	}
+	for (int32 Index = UsedWallMarkSprites; Index < PreviousWallMarkSprites; ++Index)
+	{
+		WallMarkSprites[Index]->SetVisibility(false);
 	}
 	for (int32 Index = UsedPovGlowSprites; Index < PreviousPovGlowSprites; ++Index)
 	{

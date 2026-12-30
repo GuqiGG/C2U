@@ -232,17 +232,31 @@ fn agent_export_environment(cache: Option<PathBuf>) -> Result<(c2u_assets::Cs2In
     Ok((cs2, viewer, cache))
 }
 
+fn map_agent_id(team: u8) -> Option<u32> {
+    match team {
+        2 => Some(5036),
+        3 => Some(5037),
+        _ => None,
+    }
+}
+
 fn export_scene_agents(scene: &Path, output: &Path, cache: Option<PathBuf>, force: bool) -> Result<()> {
     if output.canonicalize().ok().zip(scene.canonicalize().ok()).is_some_and(|(out, src)| out == src) {
         anyhow::bail!("agent manifest path must differ from the scene path");
     }
     let scene = c2u_scene::read(scene)?;
+    const MAP_DEFAULT_IDS: [u32; 2] = [5036, 5037];
     let ids: BTreeSet<_> = scene.players.iter().flat_map(|p| p.agent_def_index.iter().flatten().copied())
         .filter(|id| !matches!(id, 0 | 65535)).collect();
     let paths: BTreeSet<_> = scene.players.iter().flat_map(|p| p.agent_model_path.iter().flatten())
         .filter(|path| !path.is_empty()).map(|path| path.replace('\\', "/").to_ascii_lowercase()).collect();
+    let default_ids: BTreeSet<_> = ids.iter().copied().filter(|id| MAP_DEFAULT_IDS.contains(id))
+        .chain(scene.players.iter().flat_map(|p| p.team.iter().zip(&p.alive))
+            .filter(|(_, alive)| **alive)
+            .filter_map(|(&team, _)| map_agent_id(team)))
+        .collect();
     let mut manifest = AgentManifest::default();
-    if ids.is_empty() && paths.is_empty() {
+    if ids.is_empty() && paths.is_empty() && default_ids.is_empty() {
         manifest.write_to(output)?;
         return Ok(());
     }
@@ -250,45 +264,53 @@ fn export_scene_agents(scene: &Path, output: &Path, cache: Option<PathBuf>, forc
     let exporter = AgentExporter::new(&cs2, &viewer, &cache)?;
     let mut requested = BTreeMap::<AgentModel, (Vec<u32>, Vec<String>)>::new();
     let mut index = AgentManifest::default();
-    if !ids.is_empty() {
-        let items = if ids.iter().any(|&id| !matches!(id, 5036 | 5037)) {
-            exporter.items()?
-        } else {
+    let items = if ids.is_empty() && default_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        exporter.items().unwrap_or_else(|err| {
+            eprintln!("warning: could not read the local CS2 agent items table: {err}");
             BTreeMap::new()
-        };
-        let map_defaults = if ids.iter().any(|&id| matches!(id, 5036 | 5037)) {
-            exporter.map_default_models(&scene.meta.map_name).unwrap_or_else(|err| {
-                eprintln!("warning: could not resolve map default agent models: {err}");
-                BTreeMap::new()
-            })
-        } else {
+        })
+    };
+    let map = scene.meta.map_name.to_ascii_lowercase();
+    let map_defaults = if default_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        exporter.map_default_models(&map).unwrap_or_else(|err| {
+            eprintln!("warning: could not resolve map default agent models: {err}");
             BTreeMap::new()
-        };
-        for id in ids {
-            if matches!(id, 5036 | 5037) {
-                let mut exported = false;
-                if let Some(models) = map_defaults.get(&id) {
-                    for model in models {
-                        match exporter.export(model, force) {
-                            Ok((file, fresh)) => {
-                                let relative = model.relative_gltf();
-                                eprintln!("{} map default {relative}", if fresh { "exported" } else { "cached" });
-                                manifest.by_id.insert(id, file.to_string_lossy().replace('\\', "/"));
-                                exported = true;
-                                break;
-                            }
-                            Err(err) => eprintln!("warning: {err}"),
-                        }
-                    }
+        })
+    };
+    let phoenix = AgentModel::parse("characters/models/tm_phoenix/tm_phoenix.vmdl")?;
+    for id in default_ids {
+        let models = map_defaults.get(&id).map(Vec::as_slice).unwrap_or_default();
+        let fallback = items.get(&id).filter(|model| !models.contains(model));
+        let exported = (id == 5036).then_some((&phoenix, "Phoenix default")).into_iter()
+            .chain(models.iter().filter(|model| id != 5036 || *model != &phoenix).map(|model| (model, "map default")))
+            .chain(fallback.map(|model| (model, "items table default")))
+            .find_map(|(model, source)| match exporter.export(model, force) {
+                Ok((file, fresh)) => {
+                    let relative = model.relative_gltf();
+                    eprintln!("{} {source} {relative} for {map} ({id})", if fresh { "exported" } else { "cached" });
+                    Some((file, relative))
                 }
-                if !exported {
-                    eprintln!("warning: no available map default agent {id} for {}", scene.meta.map_name);
+                Err(err) => {
+                    eprintln!("warning: {err}");
+                    None
                 }
-            } else if let Some(model) = items.get(&id) {
-                requested.entry(model.clone()).or_default().0.push(id);
-            } else {
-                eprintln!("warning: agent definition {id} has no model in the local CS2 items table");
-            }
+            });
+        if let Some((file, relative)) = exported {
+            manifest.by_id.insert(id, file.to_string_lossy().replace('\\', "/"));
+            index.map_defaults.entry(map.clone()).or_default().insert(id, relative);
+        } else {
+            eprintln!("warning: no available default agent {id} for {map}");
+        }
+    }
+    for id in ids.into_iter().filter(|id| !MAP_DEFAULT_IDS.contains(id)) {
+        if let Some(model) = items.get(&id) {
+            requested.entry(model.clone()).or_default().0.push(id);
+        } else {
+            eprintln!("warning: agent definition {id} has no model in the local CS2 items table");
         }
     }
     for path in paths {
@@ -323,7 +345,8 @@ fn export_scene_agents(scene: &Path, output: &Path, cache: Option<PathBuf>, forc
             let Some(wear) = player.glove_wear.get(row).copied().flatten() else { continue };
             let base = player.agent_model_path.get(row).and_then(Option::as_deref)
                 .and_then(|path| manifest.by_path.get(&path.replace('\\', "/").to_ascii_lowercase()))
-                .or_else(|| player.agent_def_index.get(row).copied().flatten().and_then(|id| manifest.by_id.get(&id)));
+                .or_else(|| player.agent_def_index.get(row).copied().flatten().and_then(|id| manifest.by_id.get(&id)))
+                .or_else(|| player.team.get(row).copied().and_then(map_agent_id).and_then(|id| manifest.by_id.get(&id)));
             if let Some(base) = base {
                 glove_requests.insert((base.clone(), definition, paint_kit, wear.to_bits()));
             }
